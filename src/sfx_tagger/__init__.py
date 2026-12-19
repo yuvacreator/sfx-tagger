@@ -1,3 +1,3 @@
-"""sfx-tagger: Acoustic SFX analyzer, classifier, and agent-ready search CLI."""
+"""sfx-tagger: Acoustic SFX analyzer, optional CLAP AI tagger, and multi-layer planner CLI."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
