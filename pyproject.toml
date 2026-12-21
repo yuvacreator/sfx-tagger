@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sfx-tagger"
-version = "0.2.0"
+version = "0.3.0"
 description = "Acoustic SFX analyzer, optional CLAP AI tagger, and multi-layer video beat planner CLI"
 readme = "README.md"
 requires-python = ">=3.10"

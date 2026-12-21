@@ -49,6 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
     plan_p.add_argument("--style", choices=sorted(STYLE_PROFILES.keys()), default="cinematic")
     plan_p.add_argument("--include-synthetic", action="store_true")
     plan_p.add_argument("-o", "--output", type=Path, default=Path("mix_plan.json"))
+    plan_p.add_argument("--layers", type=int, choices=[3, 4, 5], default=4)
+    plan_p.add_argument("--cues", type=Path, help="JSON array of timed motion events")
     plan_p.add_argument("--render", type=Path, default=None, help="Optional output MP4 to render directly")
 
     return parser
@@ -110,10 +112,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             data,
             style=args.style,
             exclude_synthetic=not args.include_synthetic,
+            layers_per_beat=args.layers,
+            cues=json.loads(args.cues.read_text(encoding="utf-8")) if args.cues else None,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(plan, indent=2), encoding="utf-8")
         print(f"Planned {plan['layer_count']} SFX layers across {len(plan['detected_cuts_sec'])} beat(s) -> {args.output}")
+        for warning in plan["warnings"]:
+            print(warning, file=sys.stderr)
         if args.render is not None:
             render_plan(plan, args.render)
             print(f"Rendered SFX mix -> {args.render}")

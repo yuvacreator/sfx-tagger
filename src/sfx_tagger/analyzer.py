@@ -9,10 +9,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import List, Tuple
 
+import hashlib
+
 import numpy as np
 
 SAMPLE_RATE = 16000
-AUDIO_EXTENSIONS = {".wav", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus"}
+AUDIO_EXTENSIONS = {".wav", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus", ".wma", ".aiff", ".aif"}
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,7 @@ class SFXAnalysis:
     brightness: str
     intensity: str
     tags: List[str]
+    audio_id: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -279,5 +282,6 @@ def analyze_file(path: Path) -> SFXAnalysis:
         category=category,
         brightness=brightness,
         intensity=intensity,
+        audio_id=hashlib.sha256(samples.tobytes()).hexdigest(),
         tags=tags,
     )

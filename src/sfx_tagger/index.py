@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Set
 from .ai_tagger import classify_with_clap, is_ai_available
 from .analyzer import AUDIO_EXTENSIONS, SFXAnalysis, analyze_file
 
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 
 STYLE_PROFILES: Dict[str, Dict[str, Set[str]]] = {
     "cinematic": {
@@ -107,7 +107,7 @@ def search_index(
 
     for item in index_data.get("items", []):
         cat = item.get("category", "")
-        if profile and cat in profile["blocked"]:
+        if profile and cat not in profile["allowed"]:
             continue
         if category and cat != category:
             continue
