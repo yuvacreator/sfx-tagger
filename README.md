@@ -1,16 +1,8 @@
 # sfx-tagger
 
-Open-source SFX analyzer, offline/CLAP audio similarity search, UCS metadata tagger, and multi-layer video sound-design CLI.
+**Make professional sound effects easy.**
 
-Built to give solo creators, editors, and AI video-editing agents the core workflows that usually live behind expensive desktop apps—**free, offline-first, and scriptable**:
-
-- **Sononym-style Audio Similarity (`similar`):** Offline 16-band log-mel spectral fingerprinting (`numpy` only) + optional **CLAP** neural embeddings (`sfx-tagger[ai]`).
-- **Universal Category System (UCS) Metadata:** Auto-tags industry `CatID` (`WHSH`, `SWSHCut`, `IMPT`, `DSGNRsr`, `UI`, `DSGNGlt`, `AMB`) and suggests non-destructive UCS names without mangling legacy filenames.
-- **Padded Active-Window Analysis:** `-42 dB` gate with `+40ms` pre-pad / `+100ms` tail-pad preserves natural reverb tails and transients while ignoring leading silence in raw downloads.
-- **Anti-Machine-Gun Micro-Variation:** Cycles unique sounds via SHA-256 `audio_id` and adds subtle speed/pitch (`±1.5%–3%`), gain, and stereo `pan` variations on repeated assets.
-- **Vocal-Pocket EQ Carving + Sidechain Ducking:** Carves `2.2 kHz` speech mids out of the SFX bus when dialogue is present so **sub-bass punch and crisp air stay intact**.
-- **Auto Motion-Energy Beat Detection:** Supplements scene cuts with frame-difference motion peaks so continuous 3D motion-graphics videos don't miss climax bursts.
-- **NLE Interoperability:** Exports timecoded cue sheets (`--export-csv`) and isolated mastered stereo SFX stems (`--stem-wav`) for Premiere Pro, DaVinci Resolve, After Effects, or Reaper.
+An open-source CLI for finding, layering, and syncing sound effects from your own library. Quick workflows work from a short brief. Pro workflows use the same editable plan.
 
 ## Requirements
 
@@ -28,51 +20,44 @@ pip install -e ".[ai]"
 uv tool install .
 ```
 
-## Quick Start
+## Quick mode
 
-### 1. Scan an SFX library (with UCS + fingerprint + optional CLAP AI)
+Scan your library once, then build and render a first pass.
 
-```bash
+```sh
 sfx-tagger scan ./my-sfx-library -o sfx_index.json
-sfx-tagger scan ./my-sfx-library -o sfx_index.json --ai
+sfx-tagger plan promo.mp4 --brief "soft cinematic, keep voice clear" --render mixed.mp4
 ```
 
-### 2. Inspect a single file
+Briefs recognize a small set of English keywords. Speech-related terms select the podcast style, and words such as “soft” and “subtle” request fewer, quieter layers. Use `--style` to override the inferred style. The planner starts with detected scene cuts. For continuous clips, `--auto-motion` adds estimated motion peaks. Use explicit cues for frame-accurate placement.
 
-```bash
-sfx-tagger inspect ./my-sfx-library/whoosh_01.wav
+## Pro mode
+
+```sh
+sfx-tagger plan promo.mp4 --cues events.json --style ui-motion --export-csv cue-sheet.csv -o mix_plan.json
+sfx-tagger render mix_plan.json -o mixed.mp4 --stem-wav effects.wav
+```
+
+A cue uses `time_ms` for contact and optional `start_ms` and `end_ms` for the allowed effects window. Supported cue types are `cut`, `reveal`, `pip_in`, `pip_move`, `pip_out`, and `zoom`. Each cue can override `layers` (1–5), `gain_db` and motion `pan`. Explicit cues take precedence over auto-detection.
+
+Adjust a layer’s source path, trim, timeline start, volume, or pan in the saved plan. The render command uses the saved placements as written. It does not rank or replace clips. Rescan the library to add transient onsets to existing indexes. The optional WAV contains the combined stereo effects bus at 48 kHz and 24 bits. Place it at the start of the edit. The first audio stream drives speech-band ducking, so music in that range can also affect the ducking.
+
+## Library tools
+
+```sh
 sfx-tagger inspect ./my-sfx-library/whoosh_01.wav --json
+sfx-tagger search "crisp" --style cinematic --exclude-synthetic
+sfx-tagger similar ./ref_whoosh.wav -i sfx_index.json --limit 5
 ```
 
-### 3. Search by keyword, UCS, style, or CLAP semantic text
+The index includes suggested UCS metadata and a 16-band spectral fingerprint for offline similarity searches. Install the optional AI dependencies and scan with `--ai` to enable CLAP search.
 
-```bash
-sfx-tagger search "crisp" --style cinematic --ucs WHSH --exclude-synthetic
-sfx-tagger search "heavy metallic slice" --semantic --style cinematic
-```
+## Running tests
 
-### 4. Find acoustically similar sounds (offline or CLAP)
-
-```bash
-sfx-tagger similar ./ref_whoosh.wav -i sfx_index.json --style cinematic --limit 5
-```
-
-### 5. Plan, export cues/stems, and render a 3–5 layer mix
-
-```bash
-sfx-tagger plan ./promo.mp4 -i sfx_index.json --style cinematic --layers 4 \
-  --auto-motion --export-csv cues.csv --stem-wav sfx_stem.wav \
-  -o mix_plan.json --render promo_sfx.mp4
-```
-
-You can also pass explicit `--cues events.json` for frame-exact motion events (`cut`, `reveal`, `pip_in`, `pip_move`, `pip_out`, `zoom`).
-
-## Running Tests
-
-```bash
+```sh
 pytest -v
 ```
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

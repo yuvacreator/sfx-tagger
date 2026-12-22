@@ -58,6 +58,7 @@ class SFXAnalysis:
     fingerprint: List[float]
     tags: List[str]
     audio_id: str = ""
+    onset_ms: int | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -114,12 +115,11 @@ def _db(value: float, floor_db: float = -96.0) -> float:
 
 def _compute_envelope(samples: np.ndarray, sr: int, hop_ms: int = 10) -> Tuple[np.ndarray, int]:
     hop = max(1, int(sr * hop_ms / 1000))
-    n_frames = max(1, len(samples) // hop)
-    trimmed = samples[: n_frames * hop]
-    if len(trimmed) == 0:
-        return np.zeros(1, dtype=np.float32), hop
-    frames = trimmed.reshape(n_frames, hop)
+    n_frames, remainder = divmod(len(samples), hop)
+    frames = samples[: n_frames * hop].reshape(n_frames, hop)
     rms_env = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+    if remainder:
+        rms_env = np.append(rms_env, np.sqrt(np.mean(samples[-remainder:] ** 2) + 1e-12))
     return rms_env, hop
 
 
@@ -135,12 +135,12 @@ def _find_active_bounds(
     total_ms = int(round(total_samples / sr * 1000))
     env_max = float(np.max(env)) if len(env) else 0.0
     if env_max <= 1e-7:
-        return 0, max(0, len(env) - 1), 0, max(10, total_ms)
+        return 0, max(0, len(env) - 1), 0, max(1, total_ms)
 
     gate = env_max * 0.008  # ~ -42 dB relative to peak (preserves natural tails)
     active_idx = np.where(env >= gate)[0]
     if len(active_idx) == 0:
-        return 0, max(0, len(env) - 1), 0, max(10, total_ms)
+        return 0, max(0, len(env) - 1), 0, max(1, total_ms)
 
     hop_ms = hop / sr * 1000.0
     raw_start_f = int(active_idx[0])
@@ -148,7 +148,7 @@ def _find_active_bounds(
 
     start_ms = max(0, int(round(raw_start_f * hop_ms)) - pre_pad_ms)
     end_ms = min(total_ms, int(round((raw_end_f + 1) * hop_ms)) + post_pad_ms)
-    end_ms = max(start_ms + 10, end_ms)
+    end_ms = max(start_ms + 1, end_ms)
     return raw_start_f, raw_end_f, start_ms, end_ms
 
 
@@ -290,7 +290,7 @@ def analyze_file(path: Path) -> SFXAnalysis:
     core_dur_sec = max(0.01, (c_end - c_start) / sr)
 
     # Padded bounds drive playback trim so tails/attacks are never clipped.
-    active_dur_sec = round(max(0.01, (active_end_ms - active_start_ms) / 1000.0), 3)
+    active_dur_sec = round((active_end_ms - active_start_ms) / 1000.0, 3)
 
     peak_amp = float(np.max(np.abs(core_samples)))
     rms_amp = float(np.sqrt(np.mean(core_samples ** 2) + 1e-12))
@@ -299,16 +299,23 @@ def analyze_file(path: Path) -> SFXAnalysis:
     crest_db = round(peak_db - rms_db, 2)
 
     local_peak_f = int(np.argmax(core_env)) if len(core_env) else 0
-    core_peak_ms = int(round((local_peak_f * hop / sr) * 1000))
-    peak_offset_ms = int(round(raw_start_f * hop / sr * 1000)) + core_peak_ms
+    peak_frame = core_samples[local_peak_f * hop : (local_peak_f + 1) * hop]
+    peak_sample = local_peak_f * hop + int(np.argmax(np.abs(peak_frame)))
+    core_peak_ms = round(peak_sample / sr * 1000)
+    peak_offset_ms = min(active_end_ms - 1, round((c_start + peak_sample) / sr * 1000))
     active_peak_offset_ms = max(0, peak_offset_ms - active_start_ms)
     peak_ratio = round(min(1.0, core_peak_ms / max(1.0, core_dur_sec * 1000.0)), 3)
 
+    onset_ms = None
     env_max = float(core_env[local_peak_f]) if len(core_env) else 0.0
     if env_max > 1e-9:
         start_frames = np.where(core_env[: local_peak_f + 1] >= 0.10 * env_max)[0]
         high_frames = np.where(core_env[: local_peak_f + 1] >= 0.90 * env_max)[0]
         t_start = int(start_frames[0]) if len(start_frames) else 0
+        onset_frame = core_samples[t_start * hop : (t_start + 1) * hop]
+        crossing = np.flatnonzero(np.abs(onset_frame) >= 0.1 * peak_amp)
+        onset_sample = t_start * hop + (int(crossing[0]) if crossing.size else 0)
+        onset_ms = min(peak_offset_ms, round((c_start + onset_sample) / sr * 1000))
         t_high = int(high_frames[0]) if len(high_frames) else local_peak_f
         attack_ms = int(round(max(0, t_high - t_start) * hop / sr * 1000))
         tail_frames = core_env[local_peak_f:]
@@ -321,7 +328,7 @@ def analyze_file(path: Path) -> SFXAnalysis:
     centroid_hz = round(centroid_hz, 1)
     bandwidth_hz = round(bandwidth_hz, 1)
     sub_ratio = round(sub_ratio, 3)
-    zcr = round(float(np.mean(np.abs(np.diff(np.signbit(core_samples))))), 4)
+    zcr = round(float(np.mean(np.diff(np.signbit(core_samples)))), 4) if len(core_samples) > 1 else 0.0
     fingerprint = compute_fingerprint(core_samples, sr, n_bands=16)
 
     category, brightness, intensity, is_synthetic, tags = _classify_sfx(
@@ -365,4 +372,5 @@ def analyze_file(path: Path) -> SFXAnalysis:
         fingerprint=fingerprint,
         audio_id=hashlib.sha256(samples.tobytes()).hexdigest(),
         tags=tags,
+        onset_ms=onset_ms,
     )

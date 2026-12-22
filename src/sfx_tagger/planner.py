@@ -1,19 +1,19 @@
-"""Video beat detection (scene cuts + motion-energy peaks), 3-5 layer SFX planning, EQ carving, and stems/CSV export."""
+"""Video beat detection and cue-driven SFX mix planning."""
 
 from __future__ import annotations
 
 import csv
 import math
-import re
-import subprocess
 import tempfile
 from collections import Counter
+import re
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
 
-from .index import search_index
+from .index import STYLE_PROFILES
 
 
 def probe_video_duration(video_path: Path) -> float:
@@ -46,6 +46,7 @@ def detect_scene_cuts(video_path: Path, threshold: float = 0.20) -> List[float]:
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
     times = [float(m) for m in re.findall(r"pts_time:([0-9.]+)", proc.stderr)]
+    # Deduplicate cuts closer than 0.6s
     cleaned: List[float] = []
     for t in sorted(times):
         if not cleaned or (t - cleaned[-1]) >= 0.6:
@@ -115,252 +116,201 @@ def detect_motion_peaks(
 
 # Roles in priority order. Offsets refer to the visual contact frame.
 RECIPES = {
-    "cut": ("action", "motion", "detail", "body", "lead"),
-    "reveal": ("action", "lead", "motion", "body", "detail"),
+    "cut": ("action", "motion", "body", "detail", "lead"),
+    "reveal": ("action", "motion", "lead", "body", "detail"),
     "pip_in": ("motion", "tap", "detail", "body", "lead"),
-    "pip_move": ("motion", "detail", "air", "tap", "body"),
-    "pip_out": ("motion", "air", "detail", "tap", "body"),
-    "zoom": ("motion", "body", "detail", "action", "air"),
+    "pip_move": ("motion", "air", "detail", "body", "tap"),
+    "pip_out": ("motion", "air", "body", "detail", "tap"),
+    "zoom": ("motion", "body", "air", "action", "detail"),
 }
-
+DEFAULT_LAYERS = {"cut": 1, "reveal": 4, "pip_in": 2, "pip_move": 1, "pip_out": 1, "zoom": 2}
 # Preferred families, peak offset (ms), target peak dBFS, maximum length (ms).
-# Unlocked longer caps for cinematic cuts, impacts, and whooshes while still respecting beat gaps.
 ROLES = {
-    "action": (("impact", "cut"), 0, -14, 1800),
-    "motion": (("whoosh",), -45, -20, 1200),
-    "tap": (("ui_pop", "cut"), 0, -20, 240),
-    "detail": (("ui_pop", "cut", "glitch"), 45, -28, 220),
-    "body": (("impact", "whoosh"), 12, -24, 1200),
-    "lead": (("riser", "whoosh"), -110, -26, 2200),
-    "air": (("whoosh", "glitch"), -85, -28, 600),
-}
-
-HINTS = {
-    "motion": ("whoosh", "zoom", "swish", "swoosh"),
-    "air": ("whoosh", "swish", "swoosh", "air"),
-    "body": ("bass", "sub", "deep", "low", "boom"),
-    "lead": ("riser", "swell", "build"),
-    "action": ("impact", "hit", "punch", "cut", "slice", "boom"),
-    "tap": ("tap", "button", "pop", "click"),
-    "detail": ("click", "tick", "tap", "spark"),
+    "action": (("impact", "cut", "whoosh"), 0, -15, 650),
+    "motion": (("whoosh",), -35, -21, 380),
+    "tap": (("ui_pop", "cut"), 0, -20, 210),
+    "detail": (("ui_pop", "cut"), 18, -29, 140),
+    "body": (("impact", "whoosh"), 10, -25, 280),
+    "lead": (("riser",), -75, -29, 650),
+    "air": (("whoosh",), -65, -30, 230),
 }
 
 
-def _identity(item: Dict) -> str:
+FAMILY_WORDS = {
+    "ui_pop": {"button", "click", "tap", "pop"},
+    "impact": {"impact", "hit", "punch", "thud"},
+    "riser": {"riser", "swell", "uplifter"},
+    "whoosh": {"whoosh", "zoom", "swish", "swoosh", "sweep"},
+    "cut": {"cut", "snap"},
+    "glitch": {"glitch", "static"},
+    "ambience": {"ambience", "ambient"},
+}
+DIALOGUE_DISTRACTIONS = {"cartoon", "whine", "scope", "lock", "bamboo", "beatbox",
+                         "shutter", "typing", "glitch", "bubble", "water", "whistle", "sequence",
+                         "gear", "shake", "rattle", "siren", "alarm", "bell", "message", "slap"}
+ROLE_FILTERS = {"body": "highpass=f=45,lowpass=f=450", "lead": "highpass=f=100,lowpass=f=3000",
+                "motion": "highpass=f=100", "air": "highpass=f=250,lowpass=f=8500"}
+
+
+def _identity(item):
     return item.get("audio_id") or item["path"]
 
 
-def _choose(pool, role, used, recent, selected, length, event):
+def _editorial_family(words, acoustic_family):
+    # Strong source labels disambiguate acoustically similar transients.
+    for family, labels in FAMILY_WORDS.items():
+        if words and words[0] in labels:
+            return family
+    tokens = set(words)
+    for family, labels in FAMILY_WORDS.items():
+        if tokens.intersection(labels):
+            return family
+    return acoustic_family
+
+
+def _choose(pool, role, cue, total, length, style, used, recent, selected):
     families = ROLES[role][0]
-    candidates = [item for item in pool if _identity(item) not in selected]
-    if not candidates:
-        return None
-
-    def score(item):
-        category = item["category"]
-        rank = families.index(category) if category in families else 4
-        words = set(re.findall(r"[a-z]+", item.get("filename", "").lower()))
-        if words.intersection(HINTS[role]):
-            rank = -1
-        if role == "motion" and ("zoom" if event == "zoom" else "whoosh") in words:
-            rank = -2
-        if role == "body" and words.intersection({"whoosh", "impact", "sub", "zoom", "boom"}):
-            rank -= 1
-        if role == "lead" and "riser" in words:
-            rank = -2
-        if event.startswith("pip") and words.intersection({"cartoon", "glitch", "scope", "shutter", "bamboo"}):
-            rank += 4
-        if role != "detail" and words.intersection({"gear", "shutter", "typing", "register"}):
-            rank += 3
+    allowed = STYLE_PROFILES[style]["allowed"]
+    candidates = []
+    for item, words, family in pool:
         key = _identity(item)
+        if key in selected or family not in families or family not in allowed:
+            continue
+        if style == "podcast" and words.intersection(DIALOGUE_DISTRACTIONS):
+            continue
+        if role == "action" and family == "whoosh" and not words.intersection(FAMILY_WORDS["impact"]):
+            continue
+        bass_named = bool(words.intersection({"bass", "sub", "deep", "low"}))
+        centroid = item.get("spectral_centroid_hz")
+        if role == "body" and ((family == "whoosh" and not bass_named)
+                               or (centroid is not None and centroid > 1200)):
+            continue
         duration = item.get("active_duration_sec", item["duration_sec"]) * 1000
-        mismatch = abs(math.log2(max(duration, 1) / length))
-        spectral = min(item.get("spectral_centroid_hz", 1500) / 3000, 1.0)
-        if role in ("air", "detail"):
-            spectral = -spectral
-        elif role != "body":
-            spectral = 0
-        return (
-            2 * rank + mismatch + spectral + 3 * (key in recent) + used[key] * 0.65,
-            item["path"],
-        )
-
-    return min(candidates, key=score)
-
-
-def _micro_variation(used_count: int, role: str, beat_index: int, explicit_pan: Optional[float]) -> tuple[float, float, float]:
-    """Return subtle (rate_factor, gain_offset_db, pan) to prevent the robotic 'machine gun effect'."""
-    if used_count <= 0:
-        rate = 1.0
-        gain_jitter = 0.0
-    else:
-        # Alternate slightly lower/higher (±2.5% speed/pitch) — organic without chipmunk artifacts.
-        sign = 1.0 if (used_count + beat_index) % 2 == 0 else -1.0
-        rate = round(1.0 + sign * min(0.03, 0.015 * min(2, used_count)), 4)
-        gain_jitter = round(-0.75 * (used_count % 2), 2)
-
-    if explicit_pan is not None:
-        pan = float(explicit_pan)
-    elif role in ("motion", "air", "detail"):
-        pan = 0.16 if beat_index % 2 == 0 else -0.16
-    else:
-        pan = 0.0
-    return rate, gain_jitter, pan
+        if role in ("tap", "detail") and duration > length * 2:
+            continue
+        layer = _place(item, role, cue, total, length, style)
+        if layer is None:
+            continue
+        layer["category"] = family
+        kept = layer["trim_end_ms"] - layer["trim_start_ms"]
+        brightness = min((centroid if centroid is not None else 1500) / 3000, 1.0)
+        score = (1.5 * families.index(family) + abs(math.log2(max(duration, 1) / length))
+                 + (1 - min(1, kept / max(duration, 1))) + 1.5 * (key in recent)
+                 + used[key] * 0.35)
+        if role in ("motion", "tap", "lead"):
+            score -= 0.8 * bool(words.intersection({"clean", "smooth", "soft", "tight", "tactile"}))
+        if role == "motion" and cue["type"] == "zoom" and "zoom" in words:
+            score -= 1.5
+        if role == "motion" and cue["type"].startswith("pip") and "zoom" in words:
+            score += 0.6
+        if role == "body":
+            score += brightness - bass_named
+        if role == "air":
+            score -= 0.7 * ("air" in words)
+        candidates.append((score, item["path"], key, layer))
+    return min(candidates, key=lambda candidate: candidate[:2])[2:] if candidates else (None, None)
 
 
-def _place(item, role, cue, total, length, style, used_count: int = 0, beat_index: int = 0):
+def _place(item, role, cue, total, length, style):
     _, offset, level, _ = ROLES[role]
     beat = cue["time_ms"]
     if cue["type"] == "pip_out":
+        if beat == 0:
+            return None
         offset = min(offset, -35)
     target = max(0, min(total - 1, beat + offset))
+    earliest = cue.get("start_ms", 0)
+    target = max(earliest, target)
     first = int(item.get("active_start_ms", 0))
     last = int(item.get("active_end_ms", round(item["duration_sec"] * 1000)))
     peak = first + int(item.get("active_peak_offset_ms", item.get("peak_offset_ms", 0) - first))
     peak = max(first, min(last - 1, peak))
-    before = min(peak - first, target, int(length * (0.9 if role == "lead" else 0.55)))
+    onset = item.get("onset_ms")
+    anchor = max(first, min(peak, onset)) if onset is not None and role in ("action", "tap") else peak
+    # Trim the front at the timeline boundary instead of moving the peak.
+    before = min(anchor - first, target - earliest, int(length * (0.82 if role in ("lead", "motion") else 0.4)))
     start = target - before
-    stop = beat if cue["type"] == "pip_out" else total
-    span = min(length, last - peak + before, stop - start)
-    if span <= 0:
+    stop = cue.get("end_ms", total)
+    if cue["type"] == "pip_out":
+        stop = min(beat, stop)
+    span = min(length, last - anchor + before, stop - start)
+    if span <= before:
         return None
-
-    rate, gain_jitter, pan = _micro_variation(
-        used_count=used_count,
-        role=role,
-        beat_index=beat_index,
-        explicit_pan=cue.get("pan"),
-    )
-    level = level + cue.get("gain_db", 0) + gain_jitter - (4 if style == "podcast" else 0)
+    level += cue.get("gain_db", 0) - (4 if style == "podcast" else 0)
     gain = min(9, level - item.get("peak_db", 0))
     return {
-        "role": role,
-        "event": cue["type"],
-        "beat_ms": beat,
-        "peak_ms": target,
-        "start_ms": start,
-        "trim_start_ms": peak - before,
-        "trim_end_ms": peak - before + span,
-        "volume": round(10 ** (gain / 20), 6),
-        "gain_db": round(gain, 2),
-        "rate": rate,
-        "pan": round(pan, 3),
-        "category": item["category"],
-        "ucs_cat_id": item.get("ucs_cat_id", ""),
-        "filename": item.get("filename", Path(item["path"]).name),
+        "role": role, "event": cue["type"], "beat_ms": beat, "anchor_ms": target,
+        "peak_ms": target + peak - anchor if peak - anchor + before < span else None,
+        "start_ms": start, "trim_start_ms": anchor - before, "trim_end_ms": anchor - before + span,
+        "volume": round(10 ** (gain / 20), 6), "gain_db": round(gain, 2), "rate": 1.0,
+        "ucs_cat_id": item.get("ucs_cat_id", ""), "pan": cue.get("pan", 0) if role in ("motion", "air") else 0,
+        "category": item["category"], "filename": item.get("filename", Path(item["path"]).name),
         "path": item["path"],
     }
 
 
-def build_layered_plan(
-    video_path: Path,
-    index_data: Dict,
-    style: str = "cinematic",
-    exclude_synthetic: bool = True,
-    layers_per_beat: int = 4,
-    cues: Optional[List[Dict]] = None,
-    auto_motion: bool = False,
-) -> Dict:
-    """Use explicit motion cues when supplied, otherwise detect scene cuts (+ optional motion peaks)."""
+def build_layered_plan(video_path: Path, index_data: Dict, style: str = "cinematic",
+                       exclude_synthetic: bool = True, layers_per_beat: Optional[int] = None,
+                       cues: Optional[List[Dict]] = None,
+                       auto_motion: bool = False) -> Dict:
+    """Use explicit motion cues when supplied, otherwise detect scene cuts."""
     duration = probe_video_duration(video_path)
     total = round(duration * 1000)
-    if layers_per_beat not in (3, 4, 5):
-        raise ValueError("Choose 3, 4 or 5 layers")
-
-    warnings: List[str] = []
+    if layers_per_beat is not None and (type(layers_per_beat) is not int or not 1 <= layers_per_beat <= 5):
+        raise ValueError("Choose 1 to 5 layers")
+    if style not in STYLE_PROFILES:
+        raise ValueError(f"Unknown style: {style}")
     if cues is None:
-        scene_cuts = detect_scene_cuts(video_path)
-        combined = list(scene_cuts)
-        # Auto-augment with motion-energy peaks when requested or on continuous footage (>6s with <3 cuts).
-        if auto_motion or (video_path.is_file() and duration >= 6.0 and len(scene_cuts) < 3):
-            motion_peaks = detect_motion_peaks(video_path)
-            for ts in motion_peaks:
-                if all(abs(ts - existing) >= 1.0 for existing in combined):
-                    combined.append(ts)
-            combined.sort()
-            if motion_peaks:
-                warnings.append(f"Added {len(combined) - len(scene_cuts)} motion-energy beat(s) for continuous footage.")
-        cues = [
-            {"time_ms": round(t * 1000), "type": "reveal" if (i == len(combined) - 1 and duration >= 8.0) else "cut"}
-            for i, t in enumerate(combined)
-            if 0 <= round(t * 1000) < total
-        ]
-
+        cuts = detect_scene_cuts(video_path)
+        cues = [{"time_ms": round(t * 1000), "type": "cut"} for t in cuts]
+        if auto_motion:
+            cues.extend({"time_ms": round(t * 1000), "type": "pip_move"}
+                        for t in detect_motion_peaks(video_path)
+                        if all(abs(t - cut) >= 0.6 for cut in cuts))
+        cues = [cue for cue in cues if 0 <= cue["time_ms"] < total]
     if not isinstance(cues, list):
         raise ValueError("Cues must be a JSON array")
     for cue in cues:
-        if (
-            not isinstance(cue, dict)
-            or cue.get("type") not in RECIPES
-            or type(cue.get("time_ms")) is not int
-            or not 0 <= cue["time_ms"] < total
-            or type(cue.get("layers", layers_per_beat)) is not int
-            or cue.get("layers", layers_per_beat) not in (3, 4, 5)
-            or not -1 <= cue.get("pan", 0) <= 1
-            or not -36 <= cue.get("gain_db", 0) <= 6
-        ):
+        if (not isinstance(cue, dict) or cue.get("type") not in RECIPES
+                or type(cue.get("time_ms")) is not int or not 0 <= cue["time_ms"] < total
+                or type(cue.get("start_ms", 0)) is not int or not 0 <= cue.get("start_ms", 0) <= cue["time_ms"]
+                or type(cue.get("end_ms", total)) is not int or not cue["time_ms"] <= cue.get("end_ms", total) <= total
+                or ("layers" in cue and (type(cue["layers"]) is not int or not 1 <= cue["layers"] <= 5))
+                or not -1 <= cue.get("pan", 0) <= 1 or not -36 <= cue.get("gain_db", 0) <= 6):
             raise ValueError(f"Invalid motion cue: {cue}")
-
     cues = sorted(cues, key=lambda c: c["time_ms"])
-    pool = search_index(
-        index_data,
-        style=style,
-        exclude_synthetic=exclude_synthetic,
-        limit=max(1, len(index_data.get("items", []))),
-    )
-    pool = [
-        item
-        for item in pool
-        if item["category"] != "ambience"
-        and item.get("peak_db", 0) > -75
-        and item["duration_sec"] > 0
-        and not any("duplicates" in part.lower() for part in Path(item["path"]).parts)
-    ]
-    used: Counter = Counter()
+    pool = []
+    for item in index_data["items"]:
+        path = Path(item["path"])
+        if (item.get("peak_db", 0) <= -75 or item["duration_sec"] <= 0
+                or (exclude_synthetic and item.get("is_synthetic_tone"))
+                or any("duplicates" in part.lower() for part in path.parts)):
+            continue
+        words = re.findall(r"[a-z]+", item.get("filename", path.name).lower())
+        pool.append((item, set(words), _editorial_family(words, item["category"])))
+    used = Counter()
     recent = set()
-    layers: List[Dict] = []
-
+    layers, warnings = [], []
     if not cues:
-        warnings.append("No cuts detected. Supply --cues for continuous footage.")
-
+        warnings.append("No timed events found. Supply --cues or try --auto-motion.")
     for i, cue in enumerate(cues):
         selected = set()
-        count = cue.get("layers", layers_per_beat)
-        gap = cues[i + 1]["time_ms"] - cue["time_ms"] if i + 1 < len(cues) else total - cue["time_ms"]
+        count = cue.get("layers", layers_per_beat or DEFAULT_LAYERS[cue["type"]])
+        gap = cues[i+1]["time_ms"] - cue["time_ms"] if i+1 < len(cues) else total
         for role in RECIPES[cue["type"]][:count]:
             length = min(ROLES[role][3], max(120, gap))
-            item = _choose(pool, role, used, recent, selected, length, cue["type"])
-            if item is None:
-                break
-            key = _identity(item)
-            layer = _place(
-                item,
-                role,
-                cue,
-                total,
-                length,
-                style,
-                used_count=used[key],
-                beat_index=i,
-            )
+            key, layer = _choose(pool, role, cue, total, length, style, used, recent, selected)
             if layer:
+                layer["cue_index"] = i
                 layers.append(layer)
                 selected.add(key)
                 used[key] += 1
-        if len(selected) < count:
-            warnings.append(f"{cue['time_ms']} ms: placed {len(selected)} of {count} unique sounds")
+            else:
+                warnings.append(f"{cue['time_ms']} ms: no eligible {role} sound for {cue['type']}")
         recent = selected
-
-    return {
-        "video": str(video_path.resolve()),
-        "duration_sec": duration,
-        "style": style,
-        "detected_cuts_sec": [c["time_ms"] / 1000 for c in cues],
-        "cues": cues,
-        "layer_count": len(layers),
-        "layers": layers,
-        "warnings": warnings,
-    }
+    return {"video": str(video_path.resolve()), "duration_sec": duration, "style": style,
+            "detected_cuts_sec": [c["time_ms"]/1000 for c in cues], "cues": cues,
+            "layer_count": len(layers), "layers": layers, "warnings": warnings}
 
 
 def export_cue_csv(plan: Dict, csv_path: Path) -> None:
@@ -388,7 +338,7 @@ def export_cue_csv(plan: Dict, csv_path: Path) -> None:
                 {
                     "beat_ms": layer.get("beat_ms", 0),
                     "start_ms": layer.get("start_ms", 0),
-                    "duration_ms": layer.get("trim_end_ms", 0) - layer.get("trim_start_ms", 0),
+                    "duration_ms": round((layer["trim_end_ms"] - layer["trim_start_ms"]) / layer.get("rate", 1)),
                     "role": layer.get("role", ""),
                     "event": layer.get("event", ""),
                     "category": layer.get("category", ""),
@@ -403,115 +353,97 @@ def export_cue_csv(plan: Dict, csv_path: Path) -> None:
 
 
 def render_plan(plan: Dict, output_video: Path, stem_wav: Optional[Path] = None) -> None:
-    """Render to a temporary file, applying vocal-pocket EQ carving & optional stereo SFX stem export."""
+    """Render the mix and optionally export its dialogue-ducked effects as WAV."""
     layers = plan["layers"]
-    if not layers:
-        raise RuntimeError("No layers to render. Check the index and cue list.")
+    sfx_stem = stem_wav
     paths = list(dict.fromkeys(layer["path"] for layer in layers))
-    if output_video.resolve() in {Path(p).resolve() for p in [plan["video"], *paths]}:
+    inputs = {Path(p).resolve() for p in [plan["video"], *paths]}
+    if output_video.resolve() in inputs:
         raise ValueError("Output cannot replace an input file")
-
-    probe = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=index",
-            "-of",
-            "csv=p=0",
-            plan["video"],
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    has_source_audio = bool(probe.stdout.strip())
+    if sfx_stem and (sfx_stem.suffix.lower() != ".wav" or sfx_stem.resolve() in inputs | {output_video.resolve()}):
+        raise ValueError("The SFX stem must be a separate WAV output")
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                            "-show_entries", "stream=index", "-of", "csv=p=0", plan["video"]],
+                           capture_output=True, text=True, check=True)
     duration = float(plan["duration_sec"])
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Plan duration must be finite and positive")
     cmd = ["ffmpeg", "-v", "error", "-y", "-i", plan["video"]]
     filters = []
     stereo = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
-
     for i, path in enumerate(paths, 1):
         cmd.extend(["-i", path])
         ids = [n for n, layer in enumerate(layers) if layer["path"] == path]
         outputs = "".join(f"[src{n}]" for n in ids)
         filters.append(f"[{i}:a:0]{stereo},asplit={len(ids)}{outputs}")
-
     for i, layer in enumerate(layers):
-        start = layer["trim_start_ms"] / 1000
-        end = layer["trim_end_ms"] / 1000
-        fade = min(0.035, max(0.002, (end - start) / 4))
-        pan = layer.get("pan", 0)
+        start = float(layer["trim_start_ms"]) / 1000
+        end = float(layer["trim_end_ms"]) / 1000
+        delay = int(layer["start_ms"])
         rate = float(layer.get("rate", 1.0))
-        left, right = min(1, 1 - pan), min(1, 1 + pan)
-        rate_filter = (
-            f",asetrate={int(round(48000 * rate))},aresample=48000"
-            if abs(rate - 1.0) >= 0.005
-            else ""
-        )
+        pan = float(layer.get("pan", 0))
+        volume = float(layer["volume"])
+        if (not all(map(math.isfinite, (start, end, rate, pan, volume))) or not 0 <= start < end
+                or not 0 <= delay < duration * 1000 or not 0.5 <= rate <= 2
+                or not -1 <= pan <= 1 or not 0 <= volume <= 16):
+            raise ValueError(f"Invalid trim, delay, rate, pan or gain in layer {i + 1}")
+        span = (end - start) / rate
+        fade = min(.035, span / 4)
+        rate_filter = f"asetrate={round(48000 * rate)},aresample=48000," if rate != 1 else ""
+        left, right = min(1, 1-pan), min(1, 1+pan)
+        role_filter = ROLE_FILTERS.get(layer["role"])
+        tone = f"{role_filter}," if role_filter else ""
+        # Timestamp the delayed samples from zero so mixing retains their leading silence.
         filters.append(
-            f"[src{i}]atrim=start={start}:end={end},asetpts=PTS-STARTPTS"
-            f"{rate_filter},"
-            f"afade=t=in:d={min(0.002, fade)},afade=t=out:st={max(0.0, end - start - fade)}:d={fade},"
-            f"pan=stereo|c0={left}*c0|c1={right}*c1,volume={layer['volume']},"
-            f"adelay={int(layer['start_ms'])}:all=1[fx{i}]"
+            f"[src{i}]atrim=start={start}:end={end},asetpts=PTS-STARTPTS,"
+            f"{rate_filter}{tone}"
+            f"afade=t=in:d={min(.002, fade)},afade=t=out:st={span-fade}:d={fade},"
+            f"pan=stereo|c0={left}*c0|c1={right}*c1,volume={volume},"
+            f"adelay={delay}:all=1,asetpts=N/SR/TB[fx{i}]"
         )
-
     labels = "".join(f"[fx{i}]" for i in range(len(layers)))
-    filters.append(f"{labels}amix=inputs={len(layers)}:normalize=0,apad,atrim=end={duration}[bus_raw]")
-
-    if stem_wav is not None:
-        filters.append("[bus_raw]asplit=2[bus][stem_out]")
+    if layers:
+        filters.append(f"{labels}amix=inputs={len(layers)}:normalize=0,apad,atrim=end={duration},"
+                       "alimiter=limit=0.50:level=false:latency=1[bus]")
     else:
-        filters.append("[bus_raw]anull[bus]")
-
-    if has_source_audio:
-        # Vocal-pocket EQ carving preserves sub-bass punch (<180Hz) and air (>6kHz) while clearing speech mids.
-        filters.extend(
-            [
-                f"[0:a:0]{stereo},apad,atrim=end={duration},asplit=2[original][key]",
-                "[bus]equalizer=f=2200:t=q:w=1.2:g=-3.5[bus_eq]",
-                "[bus_eq][key]sidechaincompress=threshold=0.035:ratio=4:attack=8:release=180[ducked]",
-                "[original][ducked]amix=inputs=2:normalize=0[mix]",
-            ]
-        )
+        filters.append(f"anullsrc=r=48000:cl=stereo,atrim=end={duration}[bus]")
+    has_audio = bool(probe.stdout.strip())
+    effect = "bus"
+    if has_audio:
+        filters.extend([
+            f"[0:a:0]{stereo},apad,atrim=end={duration},asplit=2[original][key]",
+            "[key]highpass=f=180,lowpass=f=4500[speech_band]",
+            "[bus][speech_band]sidechaincompress=threshold=0.025:ratio=2.5:attack=6:release=140[ducked]",
+        ])
+        effect = "ducked"
+    if sfx_stem:
+        filters.append(f"[{effect}]asplit=2[effects][stem]")
+        effect = "effects"
+    if has_audio:
+        filters.append(f"[original][{effect}]amix=inputs=2:normalize=0[mix]")
     else:
-        filters.append("[bus]anull[mix]")
-
+        filters.append(f"[{effect}]anull[mix]")
     filters.append("[mix]alimiter=limit=0.84:level=false:latency=1[out]")
-
     output_video.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=output_video.parent) as directory:
+    if sfx_stem:
+        sfx_stem.parent.mkdir(parents=True, exist_ok=True)
+    stem_parent = sfx_stem.parent if sfx_stem else output_video.parent
+    with (tempfile.TemporaryDirectory(dir=output_video.parent) as directory,
+          tempfile.TemporaryDirectory(dir=stem_parent) as stem_directory):
         tmp = Path(directory) / output_video.name
         graph = Path(directory) / "graph.txt"
         expression = ";".join(filters)
-        if len(expression) > 24000:
+        if len(expression) > 6500:
             graph.write_text(expression, encoding="utf-8")
             cmd.extend(["-/filter_complex", str(graph)])
         else:
             cmd.extend(["-filter_complex", expression])
-        cmd.extend(
-            [
-                "-map",
-                "0:v:0",
-                "-map",
-                "[out]",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                str(tmp),
-            ]
-        )
-        if stem_wav is not None:
-            stem_wav.parent.mkdir(parents=True, exist_ok=True)
-            cmd.extend(["-map", "[stem_out]", "-c:a", "pcm_s16le", "-ar", "48000", str(stem_wav)])
+        cmd.extend(["-map", "0:v:0", "-map", "[out]",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(tmp)])
+        if sfx_stem:
+            tmp_stem = Path(stem_directory) / sfx_stem.name
+            cmd.extend(["-map", "[stem]", "-c:a", "pcm_s24le", str(tmp_stem)])
         subprocess.run(cmd, check=True)
         tmp.replace(output_video)
+        if sfx_stem:
+            tmp_stem.replace(sfx_stem)

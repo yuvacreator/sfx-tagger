@@ -143,3 +143,16 @@ def test_plan_exports_csv_and_stem(tmp_path: Path) -> None:
     assert csv_out.is_file() and "ucs_cat_id" in csv_out.read_text(encoding="utf-8")
     assert stem_out.is_file() and stem_out.stat().st_size > 1000
     assert vid_out.is_file()
+
+
+def test_sub_10_ms_transient_and_partial_envelope_frame(tmp_path: Path) -> None:
+    for silence_ms in (0, 10):
+        samples = np.zeros((silence_ms + 6) * 16, dtype=np.float32)
+        samples[(silence_ms + 4) * 16] = 0.8
+        path = tmp_path / f"tick_{silence_ms}.wav"
+        _write_wav(path, samples)
+        analyzed = analyze_file(path)
+        assert analyzed.active_start_ms == 0  # Pre-roll padding stays within the file.
+        assert analyzed.active_end_ms == silence_ms + 6
+        assert analyzed.peak_offset_ms == silence_ms + 4
+        assert analyzed.onset_ms == silence_ms + 4

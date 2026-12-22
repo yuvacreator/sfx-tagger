@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -54,18 +55,24 @@ def build_parser() -> argparse.ArgumentParser:
     sim_p.add_argument("--limit", type=int, default=5)
     sim_p.add_argument("--json", action="store_true", help="Output raw JSON")
 
-    plan_p = sub.add_parser("plan", help="Detect video beats and build a 3-5 layer SFX mix plan.")
+    plan_p = sub.add_parser("plan", help="Build an editable SFX mix from detected cuts or explicit cues.")
     plan_p.add_argument("video", type=Path, help="Input video file")
     plan_p.add_argument("-i", "--index", type=Path, default=Path("sfx_index.json"))
-    plan_p.add_argument("--style", choices=sorted(STYLE_PROFILES.keys()), default="cinematic")
+    plan_p.add_argument("--style", choices=sorted(STYLE_PROFILES.keys()))
+    plan_p.add_argument("--brief", help="Optional English direction, e.g. 'soft cinematic, keep voice clear'")
     plan_p.add_argument("--include-synthetic", action="store_true")
     plan_p.add_argument("-o", "--output", type=Path, default=Path("mix_plan.json"))
-    plan_p.add_argument("--layers", type=int, choices=[3, 4, 5], default=4)
+    plan_p.add_argument("--layers", type=int, choices=range(1, 6), help="Override the layer budget")
     plan_p.add_argument("--cues", type=Path, help="JSON array of timed motion events")
     plan_p.add_argument("--auto-motion", action="store_true", help="Augment cuts with frame-diff motion peaks")
     plan_p.add_argument("--export-csv", type=Path, default=None, help="Export NLE/DAW cue sheet CSV")
-    plan_p.add_argument("--stem-wav", type=Path, default=None, help="Also export isolated stereo SFX stem WAV")
+    plan_p.add_argument("--stem-wav", "--sfx-stem", type=Path, help="Export a 24-bit stereo SFX WAV with --render")
     plan_p.add_argument("--render", type=Path, default=None, help="Optional output MP4 to render directly")
+
+    render_p = sub.add_parser("render", help="Render a saved plan without selecting sounds again.")
+    render_p.add_argument("plan", type=Path, help="Saved mix plan JSON")
+    render_p.add_argument("-o", "--output", type=Path, required=True, help="Output MP4")
+    render_p.add_argument("--stem-wav", "--sfx-stem", type=Path, help="Export the effects as a stereo WAV")
 
     return parser
 
@@ -145,16 +152,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "plan":
+        if args.stem_wav and not args.render:
+            parser.error("--stem-wav requires --render")
+        words = set(re.findall(r"[a-z]+", (args.brief or "").lower()))
+        dialogue = bool(words.intersection({"voice", "dialogue", "speech", "podcast"}))
+        restrained = bool(words.intersection({"soft", "subtle", "quiet", "restrained", "clean"}))
+        style = args.style or ("podcast" if dialogue else "ui-motion" if "ui" in words else
+                               "tech-promo" if "saas" in words else "cinematic")
         data = load_index(args.index)
+        cues = json.loads(args.cues.read_text(encoding="utf-8")) if args.cues else None
         plan = build_layered_plan(
             args.video,
             data,
-            style=args.style,
+            style=style,
             exclude_synthetic=not args.include_synthetic,
-            layers_per_beat=args.layers,
-            cues=json.loads(args.cues.read_text(encoding="utf-8")) if args.cues else None,
+            layers_per_beat=args.layers or (2 if restrained else None),
+            cues=cues,
             auto_motion=args.auto_motion,
         )
+        if restrained:
+            for layer in plan["layers"]:
+                if "gain_db" not in plan["cues"][layer["cue_index"]]:
+                    layer["volume"] = round(layer["volume"] * 10 ** (-3 / 20), 6)
+                    layer["gain_db"] -= 3
+        inputs = {path.resolve() for path in (args.video, args.index, args.cues) if path is not None}
+        inputs.update(Path(item["path"]).resolve() for item in data["items"])
+        outputs = [path.resolve() for path in (args.output, args.export_csv, args.render, args.stem_wav) if path]
+        if inputs.intersection(outputs) or len(set(outputs)) != len(outputs):
+            parser.error("Each output must use a separate path outside the input files")
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(plan, indent=2), encoding="utf-8")
         print(f"Planned {plan['layer_count']} SFX layers across {len(plan['detected_cuts_sec'])} beat(s) -> {args.output}")
@@ -168,6 +193,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Rendered SFX mix -> {args.render}")
             if args.stem_wav is not None:
                 print(f"Exported isolated SFX stem WAV -> {args.stem_wav}")
+        return 0
+
+    if args.command == "render":
+        if args.plan.resolve() in {path.resolve() for path in (args.output, args.stem_wav) if path}:
+            parser.error("Render outputs cannot replace the plan")
+        plan = json.loads(args.plan.read_text(encoding="utf-8"))
+        render_plan(plan, args.output, stem_wav=args.stem_wav)
+        print(f"Rendered saved plan -> {args.output}")
         return 0
 
     return 1
