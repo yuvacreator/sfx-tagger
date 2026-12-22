@@ -59,6 +59,8 @@ class SFXAnalysis:
     tags: List[str]
     audio_id: str = ""
     onset_ms: int | None = None
+    swell_ms: int | None = None
+    tail_ms: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -320,9 +322,13 @@ def analyze_file(path: Path) -> SFXAnalysis:
         attack_ms = int(round(max(0, t_high - t_start) * hop / sr * 1000))
         tail_frames = core_env[local_peak_f:]
         tail_ratio = float(np.mean(tail_frames >= 0.15 * env_max)) if len(tail_frames) else 0.0
+        swell_ms = int(round(max(0, peak_offset_ms - onset_ms))) if onset_ms is not None else 0
+        tail_ms = int(round(max(0, active_end_ms - peak_offset_ms)))
     else:
         attack_ms = 0
         tail_ratio = 0.0
+        swell_ms = 0
+        tail_ms = 0
 
     centroid_hz, bandwidth_hz, sub_ratio = _spectral_stats(core_samples, sr)
     centroid_hz = round(centroid_hz, 1)
@@ -373,4 +379,6 @@ def analyze_file(path: Path) -> SFXAnalysis:
         audio_id=hashlib.sha256(samples.tobytes()).hexdigest(),
         tags=tags,
         onset_ms=onset_ms,
+        swell_ms=swell_ms,
+        tail_ms=tail_ms,
     )

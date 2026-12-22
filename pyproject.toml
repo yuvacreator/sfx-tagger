@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sfx-tagger"
-version = "0.5.0"
-description = "Open-source SFX analyzer, offline/CLAP similarity search, UCS tagger, and multi-layer video sound-design CLI"
+version = "0.6.0"
+description = "Offline-first SFX CLI for video editors & AI agents: dynamic L-R stereo panning, motion-direction detection, 3-anchor FFmpeg sync, dialogue-safe mixing, 24-bit stems, CPU synthesis, strict 1-frame QA, Browser Studio & MCP."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Yuvaraj" }]
-keywords = ["sfx", "audio", "video-editing", "ffmpeg", "cli", "sound-effects", "sound-design", "ucs", "clap"]
+keywords = ["sfx", "audio", "video-editing", "ffmpeg", "cli", "sound-effects", "sound-design", "ucs", "clap", "mcp"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",

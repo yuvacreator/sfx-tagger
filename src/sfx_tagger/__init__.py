@@ -1,3 +1,3 @@
-"""sfx-tagger: Open-source SFX analyzer, similarity search, UCS tagger, and multi-layer planner CLI."""
+"""sfx-tagger: Make professional sound design easy."""
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"

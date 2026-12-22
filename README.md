@@ -1,63 +1,132 @@
 # sfx-tagger
 
-**Make professional sound effects easy.**
+**Offline-first, open-source sound design CLI for video editors, creators, and AI coding agents.**
 
-An open-source CLI for finding, layering, and syncing sound effects from your own library. Quick workflows work from a short brief. Pro workflows use the same editable plan.
+Turn any local SFX folder into a searchable, UCS-tagged audio index — then plan, mix, spatially pan, synthesize, QA, and export 24-bit per-role stems directly from your terminal. Zero API keys, zero subscriptions, zero cloud uploads.
 
-## Requirements
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+![Offline First](https://img.shields.io/badge/mode-offline--first-orange)
 
-- Python 3.10+
-- `numpy`
-- `ffmpeg` & `ffprobe`
+---
 
-## Installation
+## Why `sfx-tagger` Is Different
+
+Most SFX tools either only search files, rely on paid cloud APIs, or dump flat mono clicks on every cut. `sfx-tagger` gives you an end-to-end, reproducible sound-design pipeline in one free CLI:
+
+- **Dynamic Constant-Power Stereo Panning (`L→R` / `R→L`):** Sweeps moving elements (`motion`, `air`, `lead`) smoothly across the stereo field using constant-power `cos(θ)/sin(θ)` math (zero center volume dip), while keeping core hits (`action`, `body`, `tap`, `detail`) locked dead-center for punch.
+- **Auto Horizontal Motion Direction Detection:** Reads downscaled frame diffs directly from video to detect whether on-screen motion travels left-to-right or right-to-left, and pans the whoosh to follow it automatically.
+- **Pre-Drop Micro-Contrast & Frequency Pockets:** Carves a subtle 30 ms trailer micro-breath before hero `reveal`/`cut` impacts and separates roles into clean frequency bands (`body` sub `42–240 Hz`, `lead` `120–3600 Hz`, `motion` air lift `4.5 kHz`, `air` `350 Hz–10 kHz`).
+- **Quick Mode + Pro Mode on ONE Schema v2 Plan:** One command gives you a playable MP4 + editable `mix_plan.json` with SHA-256 asset pinning. Pro Mode lets you `lock`, `unlock`, `swap` (idempotent `A → B → A` exact restore), and `relink` moved assets.
+- **Negation-First Brief Compiler (English + Tenglish):** Understands `"professional, keep speech clear, no pops"`, `"punchy cinematic"`, `"tight"`, `"pops vaddu"`, `"text ki sound vaddu"` — keeping cinematic presence while enabling Speech-Band VAD when voice clarity is requested, and blocking unmotivated shutter/typing/gear/bleep/shake SFX.
+- **Element-by-Element Sound Design:** Models `pip`, `passport`, `paper`, `text`, `caption`, `button`, `icon`, `cursor`, `panel`, `chart`, `logo`, and `background` across `entry`, `move`, `interaction`, `hold`, and `exit` (intentional quiet holds and fade-only silent exits).
+- **Sample-Accurate 3-Anchor Timing:** Verified FFmpeg post-trim delay reset (`atrim` → `asetpts=PTS-STARTPTS` → `adelay` → `asetpts=N/SR/TB`) with one `-i` input per layer (no `asplit+adelay+amix` deadlocks). Lands within a fraction of a frame.
+- **24-bit Stereo Stems + Strict 1-Frame QA + Auto-Repair:** Exports `48 kHz` `pcm_s24le` combined & per-role stems (`stem_action.wav`, `stem_motion.wav`, `stem_body.wav`, etc.) aligned to `00:00:00.000`. Strict QA verifies decoded LUFS, true peak (`-1.0 dBTP`), clipping, mono correlation, and **1-frame sync at 24/30/60 fps**.
+- **Offline CPU Synthesis (`make`) + Optional Earshot Adapter:** Generates original stereo `whoosh`, `riser`, `impact`, `cut`, `ui_pop`, `glitch`, and `ambience` on CPU with deterministic seeds.
+- **XSS-Safe Browser Review Studio (`studio` / `serve`):** Standalone zero-install HTML studio with A/B/C takes, Undo/Redo, Loop, Solo, Mute, Gain/Pan/Offset sliders, CSV/JSON export, and loopback `127.0.0.1` server.
+- **Scoped Stdio MCP Server (`mcp`):** Root-jailed tools (`sfx_doctor`, `sfx_search`, `sfx_make`, `sfx_plan`, `sfx_qa`) so AI coding agents can design and QA sound safely.
+
+---
+
+## Install
+
+Requirements: **Python 3.10+**, `ffmpeg` & `ffprobe` (with `adelay`, `atrim`, `aresample`, `amix`, `ebur128`, `sidechaincompress`, `alimiter`, `equalizer`, `afade`).
 
 ```bash
-pip install -e .
-# Optional CLAP neural tagging & semantic search:
+# Recommended (global CLI via uv)
+uv tool install git+https://github.com/yuvacreator/sfx-tagger.git
+
+# Or from source
+git clone https://github.com/yuvacreator/sfx-tagger.git
+cd sfx-tagger
+uv tool install --editable .
+
+# Optional local CLAP semantic embeddings
 pip install -e ".[ai]"
-# Or globally with uv:
-uv tool install .
+
+# Verify your setup
+sfx-tagger doctor
 ```
 
-## Quick mode
+---
 
-Scan your library once, then build and render a first pass.
+## Quick Start
 
-```sh
-sfx-tagger scan ./my-sfx-library -o sfx_index.json
-sfx-tagger plan promo.mp4 --brief "soft cinematic, keep voice clear" --render mixed.mp4
+```bash
+# 1. Index your local SFX library (generates UCS tags, active bounds, fingerprints)
+sfx-tagger scan ./my-sfx-library -o index.json
+
+# 2. Quick Mode: one brief -> mixed video + editable plan + 24-bit stems + Review Studio
+sfx-tagger quick edit.mp4 -i index.json \
+  --brief "professional, keep speech clear, no pops" \
+  --use-vad \
+  --stem-wav effects.wav \
+  --role-stems ./stems \
+  --render out.mp4 \
+  --studio review.html \
+  -o mix_plan.json
+
+# 3. Run strict broadcast QA (checks LUFS, dBTP, clipping, mono correlation & 1-frame sync)
+sfx-tagger qa out.mp4 --plan mix_plan.json --role-stems ./stems --stem-wav effects.wav --strict --json
 ```
 
-Briefs recognize a small set of English keywords. Speech-related terms select the podcast style, and words such as “soft” and “subtle” request fewer, quieter layers. Use `--style` to override the inferred style. The planner starts with detected scene cuts. For continuous clips, `--auto-motion` adds estimated motion peaks. Use explicit cues for frame-accurate placement.
+### Pro Mode Workflow
 
-## Pro mode
+```bash
+# Inspect cue coverage & skipped beats
+sfx-tagger coverage mix_plan.json
 
-```sh
-sfx-tagger plan promo.mp4 --cues events.json --style ui-motion --export-csv cue-sheet.csv -o mix_plan.json
-sfx-tagger render mix_plan.json -o mixed.mp4 --stem-wav effects.wav
+# Audition Take 2 for a specific layer, lock it, and re-render cleanly
+sfx-tagger swap mix_plan.json ly_ev_0_pip_in_motion --take 2
+sfx-tagger lock mix_plan.json ly_ev_0_pip_in_motion
+sfx-tagger render mix_plan.json -o pro.mp4 --use-vad --stem-wav effects.wav --role-stems ./stems
+
+# Generate an original sound offline on CPU (deterministic seed)
+sfx-tagger make "soft cinematic whoosh" --duration 0.6 --intensity 0.7 --direction right --seed 42 -o whoosh.wav
+
+# Export a shareable preset (no private local file paths leaked)
+sfx-tagger preset-export mix_plan.json -o preset.json
 ```
 
-A cue uses `time_ms` for contact and optional `start_ms` and `end_ms` for the allowed effects window. Supported cue types are `cut`, `reveal`, `pip_in`, `pip_move`, `pip_out`, and `zoom`. Each cue can override `layers` (1–5), `gain_db` and motion `pan`. Explicit cues take precedence over auto-detection.
+---
 
-Adjust a layer’s source path, trim, timeline start, volume, or pan in the saved plan. The render command uses the saved placements as written. It does not rank or replace clips. Rescan the library to add transient onsets to existing indexes. The optional WAV contains the combined stereo effects bus at 48 kHz and 24 bits. Place it at the start of the edit. The first audio stream drives speech-band ducking, so music in that range can also affect the ducking.
+## How to Get the Best Sounds
 
-## Library tools
+`sfx-tagger` is a deterministic mixing and placement engine — the quality of your final mix depends directly on **how you feed it**:
 
-```sh
-sfx-tagger inspect ./my-sfx-library/whoosh_01.wav --json
-sfx-tagger search "crisp" --style cinematic --exclude-synthetic
-sfx-tagger similar ./ref_whoosh.wav -i sfx_index.json --limit 5
-```
+1. **Use real recorded studio one-shots in your library.**
+   Keep clean 48 kHz WAV/MP3 assets (whooshes, sub impacts, crisp risers, tactile clicks). Avoid folders packed with raw synthetic beeps; `sfx-tagger` automatically detects and filters `is_synthetic_tone` files by default.
+2. **Name files descriptively for sharper editorial matching.**
+   Names like `Whoosh_Fast_Clean.wav`, `Impact_Sub_Bass.wav`, `Riser_Smooth.wav`, or `Button_Tactile.wav` let the planner pick the exact texture for `zoom`, `reveal`, `pip_in`, and `body` roles.
+3. **Write clear, directional `--brief` prompts.**
+   - Podcast / talking head with punchy transitions: `"professional, keep speech clear, no pops"` (keeps cinematic energy while turning on Speech-Band VAD!)
+   - High-energy promo / trailer: `"punchy cinematic, no pops"`
+   - Fast short-form edits / Reels: `"tight cinematic, keep voice clear"`
+   - Clean UI / SaaS demo: `"ui motion, tight, soft"`
+   - Tenglish works too: `"voice clear ga undali, pops vaddu, text ki sound vaddu"`
+4. **Pass explicit cues & motion direction when you know them.**
+   Auto-detection works well for obvious horizontal movement, but supplying `"direction": "right"` or `"direction": "left"` (or element keyframes from After Effects / HyperFrames / Remotion) locks L→R and R→L stereo fly-bys to the exact pixel motion.
+5. **Always pass `--use-vad` (or `--dialogue voice.wav`) on spoken videos.**
+   VAD engages the `2.2 kHz` vocal-pocket EQ carve and gentle sidechain **only during actual speech**, keeping pauses and transitions open, bright, and punchy.
+6. **Finish in your NLE with `--role-stems ./stems`.**
+   Drop `stem_action.wav`, `stem_motion.wav`, `stem_body.wav`, and `stem_lead.wav` straight onto `00:00:00.000` in Premiere Pro, DaVinci Resolve, or Reaper for instant individual level tweaking.
+7. **Always run `qa --strict` before publishing.**
+   Confirm `true_peak_dbtp <= -1.0`, `clipped_samples == 0`, and every layer within 1 frame of its target anchor.
 
-The index includes suggested UCS metadata and a 16-band spectral fingerprint for offline similarity searches. Install the optional AI dependencies and scan with `--ai` to enable CLAP search.
+---
 
-## Running tests
+## Privacy & Honest Limitations
 
-```sh
-pytest -v
-```
+- **100% offline-first:** Your audio, video, filenames, and paths never leave your machine.
+- **No copied reference audio:** Reference profiling extracts pacing, dynamics, and spectral statistics only.
+- **Motion detection is heuristic:** Downscaled frame-diff tracking works great for clean horizontal moves, while explicit cue/keyframe JSON is always more accurate on complex handheld scenes.
+- **Pre-bus stems:** Per-role stems are 24-bit stereo WAVs aligned to `00:00:00.000`; bus limiting runs after summing.
+- **Benchmarks:** Verified locally on macOS arm64 (`40/40` offline tests passing + real 15s `Voice_Only.mp4` render QA). Blind loudness-matched listening comparisons against commercial tools (BOOM, Krotos, Soundly) have not been benchmarked yet.
 
-## License
+---
 
-MIT. See [LICENSE](LICENSE).
+## Contributing & License
+
+Issues, PRs, real-world SFX pack feedback, and Windows/Linux test reports are very welcome.
+
+MIT — see [LICENSE](LICENSE). Built by [Yuvaraj](https://github.com/yuvacreator).
