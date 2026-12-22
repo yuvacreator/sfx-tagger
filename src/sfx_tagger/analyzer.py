@@ -1,25 +1,36 @@
-"""Acoustic feature extraction, active-window trimming, and SFX classification."""
+"""Acoustic feature extraction, padded active-window trimming, UCS mapping, and mel fingerprinting."""
 
 from __future__ import annotations
 
+import hashlib
 import math
+import re
 import subprocess
 import wave
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import List, Tuple
 
-import hashlib
-
 import numpy as np
 
 SAMPLE_RATE = 16000
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus", ".wma", ".aiff", ".aif"}
 
+# Universal Category System (UCS) CatID mapping for industry interoperability.
+UCS_MAP = {
+    "whoosh": "WHSH",
+    "cut": "SWSHCut",
+    "impact": "IMPT",
+    "riser": "DSGNRsr",
+    "ui_pop": "UI",
+    "glitch": "DSGNGlt",
+    "ambience": "AMB",
+}
+
 
 @dataclass(frozen=True)
 class SFXAnalysis:
-    """Measured acoustic properties and editorial tags for one SFX file."""
+    """Measured acoustic properties, UCS metadata, perceptual fingerprint, and editorial tags."""
 
     path: str
     filename: str
@@ -36,11 +47,15 @@ class SFXAnalysis:
     attack_ms: int
     spectral_centroid_hz: float
     spectral_bandwidth_hz: float
+    sub_ratio: float
     zero_crossing_rate: float
     is_synthetic_tone: bool
     category: str
+    ucs_cat_id: str
+    ucs_suggested_name: str
     brightness: str
     intensity: str
+    fingerprint: List[float]
     tags: List[str]
     audio_id: str = ""
 
@@ -108,47 +123,92 @@ def _compute_envelope(samples: np.ndarray, sr: int, hop_ms: int = 10) -> Tuple[n
     return rms_env, hop
 
 
-def _find_active_bounds(env: np.ndarray, hop: int, sr: int, total_samples: int) -> Tuple[int, int, int, int]:
-    """Locate active non-silent audio bounds relative to envelope peak (-34 dB gate)."""
+def _find_active_bounds(
+    env: np.ndarray,
+    hop: int,
+    sr: int,
+    total_samples: int,
+    pre_pad_ms: int = 40,
+    post_pad_ms: int = 100,
+) -> Tuple[int, int, int, int]:
+    """Locate active audio bounds using a -42 dB gate with safety pre/tail padding."""
+    total_ms = int(round(total_samples / sr * 1000))
     env_max = float(np.max(env)) if len(env) else 0.0
     if env_max <= 1e-7:
-        return 0, len(env) - 1, 0, int(round(total_samples / sr * 1000))
-    gate = env_max * 0.02  # ~ -34 dB relative to peak
+        return 0, max(0, len(env) - 1), 0, max(10, total_ms)
+
+    gate = env_max * 0.008  # ~ -42 dB relative to peak (preserves natural tails)
     active_idx = np.where(env >= gate)[0]
     if len(active_idx) == 0:
-        return 0, len(env) - 1, 0, int(round(total_samples / sr * 1000))
-    start_f = int(active_idx[0])
-    end_f = int(active_idx[-1])
-    start_ms = int(round(start_f * hop / sr * 1000))
-    end_ms = int(round(min(total_samples / sr * 1000, (end_f + 1) * hop / sr * 1000)))
-    return start_f, end_f, start_ms, max(start_ms + 10, end_ms)
+        return 0, max(0, len(env) - 1), 0, max(10, total_ms)
+
+    hop_ms = hop / sr * 1000.0
+    raw_start_f = int(active_idx[0])
+    raw_end_f = int(active_idx[-1])
+
+    start_ms = max(0, int(round(raw_start_f * hop_ms)) - pre_pad_ms)
+    end_ms = min(total_ms, int(round((raw_end_f + 1) * hop_ms)) + post_pad_ms)
+    end_ms = max(start_ms + 10, end_ms)
+    return raw_start_f, raw_end_f, start_ms, end_ms
 
 
-def _spectral_stats(samples: np.ndarray, sr: int) -> Tuple[float, float]:
+def _spectral_stats(samples: np.ndarray, sr: int) -> Tuple[float, float, float]:
+    """Return (centroid_hz, bandwidth_hz, sub_ratio < 200 Hz)."""
     if len(samples) < 64:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     window = np.hanning(len(samples))
     spectrum = np.abs(np.fft.rfft(samples * window))
     freqs = np.fft.rfftfreq(len(samples), d=1.0 / sr)
     mag_sum = float(np.sum(spectrum))
     if mag_sum <= 1e-12:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     centroid = float(np.sum(freqs * spectrum) / mag_sum)
     bandwidth = float(np.sqrt(np.sum(((freqs - centroid) ** 2) * spectrum) / mag_sum))
-    return centroid, bandwidth
+    power = spectrum ** 2
+    power_sum = float(np.sum(power))
+    sub_ratio = float(np.sum(power[freqs < 200.0]) / power_sum) if power_sum > 1e-12 else 0.0
+    return centroid, bandwidth, sub_ratio
+
+
+def compute_fingerprint(samples: np.ndarray, sr: int, n_bands: int = 16) -> List[float]:
+    """Compute a normalized 16-band log-frequency energy fingerprint for offline similarity search."""
+    if len(samples) < 64:
+        return [0.0] * n_bands
+    window = np.hanning(len(samples))
+    power = np.abs(np.fft.rfft(samples * window)) ** 2
+    freqs = np.fft.rfftfreq(len(samples), d=1.0 / sr)
+    edges = np.geomspace(40.0, max(100.0, sr / 2.0), n_bands + 1)
+    bands = []
+    for i in range(n_bands):
+        mask = (freqs >= edges[i]) & (freqs < edges[i + 1])
+        val = float(np.mean(power[mask])) if np.any(mask) else 0.0
+        bands.append(math.log1p(val * 100.0))
+    vec = np.asarray(bands, dtype=np.float32)
+    norm = float(np.linalg.norm(vec))
+    if norm > 1e-9:
+        vec /= norm
+    return [round(float(x), 4) for x in vec]
+
+
+def _make_ucs_name(cat_id: str, stem: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9]+", " ", stem).strip().title().replace(" ", "")
+    if not clean:
+        clean = "Sound"
+    return f"{cat_id}_{clean}_FX.wav"
 
 
 def _classify_sfx(
-    active_dur_sec: float,
+    core_dur_sec: float,
     crest_db: float,
     peak_ratio: float,
     attack_ms: int,
     centroid_hz: float,
     bandwidth_hz: float,
+    sub_ratio: float,
     zcr: float,
     tail_ratio: float,
 ) -> Tuple[str, str, str, bool, List[str]]:
-    """Map active-window physics to editorial category, brightness, intensity, and tags."""
+    """Map core active-window acoustics to editorial category, brightness, intensity, and tags."""
     if centroid_hz < 1200:
         brightness = "dark"
     elif centroid_hz < 3200:
@@ -164,40 +224,47 @@ def _classify_sfx(
         intensity = "smooth"
 
     # Narrowband pure-tone heuristic flags synthetic sine beeps vs rich broadband foley.
-    is_synthetic = bandwidth_hz < 320.0 and active_dur_sec < 2.0
+    is_synthetic = bandwidth_hz < 320.0 and core_dur_sec < 2.0
 
-    if active_dur_sec <= 0.45 and attack_ms <= 70 and crest_db >= 9.0:
-        category = "ui_pop" if centroid_hz >= 1350 else "impact"
-    elif peak_ratio >= 0.62 and active_dur_sec >= 0.75 and attack_ms >= 220:
+    # Order matters: sharp tiny clicks first, heavy sub impacts before generic whooshes.
+    if core_dur_sec <= 0.14 and attack_ms <= 45 and sub_ratio < 0.35:
+        category = "ui_pop"
+    elif peak_ratio >= 0.60 and core_dur_sec >= 0.70 and attack_ms >= 200:
         category = "riser"
-    elif active_dur_sec >= 3.2 and crest_db < 9.5 and tail_ratio > 0.45:
+    elif core_dur_sec <= 0.45 and attack_ms <= 70 and crest_db >= 9.0:
+        if sub_ratio >= 0.38:
+            category = "impact"
+        elif zcr >= 0.18 and centroid_hz >= 1400 and core_dur_sec >= 0.15:
+            category = "whoosh"
+        else:
+            category = "ui_pop" if centroid_hz >= 1300 else "impact"
+    elif sub_ratio >= 0.42 and peak_ratio <= 0.45 and crest_db >= 9.0:
+        # Deep cinematic boom/slam even when followed by a long reverb tail.
+        category = "impact"
+    elif core_dur_sec >= 3.2 and crest_db < 9.5 and tail_ratio > 0.45:
         category = "ambience"
     elif peak_ratio <= 0.35 and attack_ms <= 140 and crest_db >= 10.5:
-        # Even with a long reverb tail, a sharp front transient is an impact or cut.
         category = "cut" if centroid_hz >= 2600 and zcr >= 0.18 else "impact"
-    elif zcr >= 0.22 and attack_ms <= 60 and crest_db >= 12.0 and active_dur_sec <= 1.6:
+    elif zcr >= 0.22 and attack_ms <= 60 and crest_db >= 12.0 and core_dur_sec <= 1.6:
         category = "glitch"
-    elif 0.18 <= peak_ratio <= 0.78 and active_dur_sec <= 2.8:
+    elif 0.15 <= peak_ratio <= 0.80 and core_dur_sec <= 2.8:
         category = "cut" if centroid_hz >= 3000 and zcr >= 0.20 else "whoosh"
     else:
-        category = "ambience" if active_dur_sec >= 3.0 else "whoosh"
+        category = "ambience" if core_dur_sec >= 3.0 else "whoosh"
 
-    tags = [category, brightness, intensity]
-    if active_dur_sec <= 0.6:
+    tags = [category, UCS_MAP.get(category, "DSGN"), brightness, intensity]
+    if core_dur_sec <= 0.6:
         tags.append("short")
-    elif active_dur_sec <= 1.8:
+    elif core_dur_sec <= 1.8:
         tags.append("medium")
     else:
         tags.append("long")
 
     if zcr >= 0.20:
         tags.append("airy")
-    if centroid_hz < 900:
+    if centroid_hz < 900 or sub_ratio >= 0.45:
         tags.append("sub-bass")
-    if is_synthetic:
-        tags.append("synthetic-tone")
-    else:
-        tags.append("foley-rich")
+    tags.append("synthetic-tone" if is_synthetic else "foley-rich")
 
     seen = set()
     unique_tags = [t for t in tags if not (t in seen or seen.add(t))]
@@ -205,7 +272,7 @@ def _classify_sfx(
 
 
 def analyze_file(path: Path) -> SFXAnalysis:
-    """Analyze an SFX audio file using active-window trimming and return metadata."""
+    """Analyze an SFX audio file with padded active-window trimming, UCS, and mel fingerprint."""
     resolved = path.resolve()
     samples, sr = load_mono_pcm(resolved)
     if len(samples) == 0:
@@ -213,53 +280,63 @@ def analyze_file(path: Path) -> SFXAnalysis:
 
     duration_sec = round(len(samples) / sr, 3)
     env, hop = _compute_envelope(samples, sr, hop_ms=10)
-    start_f, end_f, active_start_ms, active_end_ms = _find_active_bounds(env, hop, sr, len(samples))
+    raw_start_f, raw_end_f, active_start_ms, active_end_ms = _find_active_bounds(env, hop, sr, len(samples))
 
-    s_idx = min(len(samples) - 1, start_f * hop)
-    e_idx = min(len(samples), max(s_idx + 64, (end_f + 1) * hop))
-    active_samples = samples[s_idx:e_idx]
-    active_env = env[start_f : end_f + 1]
+    # Core unpadded segment drives accurate classification metrics.
+    c_start = min(len(samples) - 1, raw_start_f * hop)
+    c_end = min(len(samples), max(c_start + 64, (raw_end_f + 1) * hop))
+    core_samples = samples[c_start:c_end]
+    core_env = env[raw_start_f : raw_end_f + 1]
+    core_dur_sec = max(0.01, (c_end - c_start) / sr)
+
+    # Padded bounds drive playback trim so tails/attacks are never clipped.
     active_dur_sec = round(max(0.01, (active_end_ms - active_start_ms) / 1000.0), 3)
 
-    peak_amp = float(np.max(np.abs(active_samples)))
-    rms_amp = float(np.sqrt(np.mean(active_samples ** 2) + 1e-12))
+    peak_amp = float(np.max(np.abs(core_samples)))
+    rms_amp = float(np.sqrt(np.mean(core_samples ** 2) + 1e-12))
     peak_db = round(_db(peak_amp), 2)
     rms_db = round(_db(rms_amp), 2)
     crest_db = round(peak_db - rms_db, 2)
 
-    local_peak_f = int(np.argmax(active_env)) if len(active_env) else 0
-    active_peak_offset_ms = int(round((local_peak_f * hop / sr) * 1000))
-    peak_offset_ms = active_start_ms + active_peak_offset_ms
-    peak_ratio = round(min(1.0, active_peak_offset_ms / max(1.0, active_dur_sec * 1000.0)), 3)
+    local_peak_f = int(np.argmax(core_env)) if len(core_env) else 0
+    core_peak_ms = int(round((local_peak_f * hop / sr) * 1000))
+    peak_offset_ms = int(round(raw_start_f * hop / sr * 1000)) + core_peak_ms
+    active_peak_offset_ms = max(0, peak_offset_ms - active_start_ms)
+    peak_ratio = round(min(1.0, core_peak_ms / max(1.0, core_dur_sec * 1000.0)), 3)
 
-    env_max = float(active_env[local_peak_f]) if len(active_env) else 0.0
+    env_max = float(core_env[local_peak_f]) if len(core_env) else 0.0
     if env_max > 1e-9:
-        start_frames = np.where(active_env[: local_peak_f + 1] >= 0.10 * env_max)[0]
-        high_frames = np.where(active_env[: local_peak_f + 1] >= 0.90 * env_max)[0]
+        start_frames = np.where(core_env[: local_peak_f + 1] >= 0.10 * env_max)[0]
+        high_frames = np.where(core_env[: local_peak_f + 1] >= 0.90 * env_max)[0]
         t_start = int(start_frames[0]) if len(start_frames) else 0
         t_high = int(high_frames[0]) if len(high_frames) else local_peak_f
         attack_ms = int(round(max(0, t_high - t_start) * hop / sr * 1000))
-        tail_frames = active_env[local_peak_f:]
+        tail_frames = core_env[local_peak_f:]
         tail_ratio = float(np.mean(tail_frames >= 0.15 * env_max)) if len(tail_frames) else 0.0
     else:
         attack_ms = 0
         tail_ratio = 0.0
 
-    centroid_hz, bandwidth_hz = _spectral_stats(active_samples, sr)
+    centroid_hz, bandwidth_hz, sub_ratio = _spectral_stats(core_samples, sr)
     centroid_hz = round(centroid_hz, 1)
     bandwidth_hz = round(bandwidth_hz, 1)
-    zcr = round(float(np.mean(np.abs(np.diff(np.signbit(active_samples))))), 4)
+    sub_ratio = round(sub_ratio, 3)
+    zcr = round(float(np.mean(np.abs(np.diff(np.signbit(core_samples))))), 4)
+    fingerprint = compute_fingerprint(core_samples, sr, n_bands=16)
 
     category, brightness, intensity, is_synthetic, tags = _classify_sfx(
-        active_dur_sec=active_dur_sec,
+        core_dur_sec=core_dur_sec,
         crest_db=crest_db,
         peak_ratio=peak_ratio,
         attack_ms=attack_ms,
         centroid_hz=centroid_hz,
         bandwidth_hz=bandwidth_hz,
+        sub_ratio=sub_ratio,
         zcr=zcr,
         tail_ratio=tail_ratio,
     )
+    ucs_cat_id = UCS_MAP.get(category, "DSGN")
+    ucs_suggested_name = _make_ucs_name(ucs_cat_id, resolved.stem)
 
     return SFXAnalysis(
         path=str(resolved),
@@ -277,11 +354,15 @@ def analyze_file(path: Path) -> SFXAnalysis:
         attack_ms=attack_ms,
         spectral_centroid_hz=centroid_hz,
         spectral_bandwidth_hz=bandwidth_hz,
+        sub_ratio=sub_ratio,
         zero_crossing_rate=zcr,
         is_synthetic_tone=is_synthetic,
         category=category,
+        ucs_cat_id=ucs_cat_id,
+        ucs_suggested_name=ucs_suggested_name,
         brightness=brightness,
         intensity=intensity,
+        fingerprint=fingerprint,
         audio_id=hashlib.sha256(samples.tobytes()).hexdigest(),
         tags=tags,
     )

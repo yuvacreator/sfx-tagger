@@ -1,3 +1,3 @@
-"""sfx-tagger: Acoustic SFX analyzer, optional CLAP AI tagger, and multi-layer planner CLI."""
+"""sfx-tagger: Open-source SFX analyzer, similarity search, UCS tagger, and multi-layer planner CLI."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
