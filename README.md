@@ -12,6 +12,12 @@ Listen on headphones at 15–17 seconds. The sound follows the violet ball as it
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Offline First](https://img.shields.io/badge/mode-offline--first-orange)
 
+## Use the free Agensi skill
+
+[Open SFX Tagger on Agensi](https://agensi.io/skills/sfx-tagger-automatic-video-sound-design) and try this prompt after [installing the CLI and FFmpeg](#install).
+
+> Use SFX Tagger on my silent product reel. Use the supplied cues and generate effects locally. Give each camera zoom a whoosh, keep related UI clicks consistent, and export separate stems. Check the rendered mix for timing drift and report repeated effects.
+
 ## Try the demo
 
 After [installing SFX Tagger and FFmpeg](#install), save the [silent MP4](https://github.com/yuvacreator/sfx-tagger/releases/download/v0.7.1/sfx-tagger-test.mp4) and [demo-cues.json](https://raw.githubusercontent.com/yuvacreator/sfx-tagger/main/docs/demo/demo-cues.json) in one folder. Run these commands there. The procedural engine generates the effects locally, so you can try the workflow without a sound library.
