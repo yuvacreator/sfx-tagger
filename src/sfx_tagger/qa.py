@@ -206,7 +206,9 @@ def measure_media_qa(
         ebur = subprocess.run(
             ["ffmpeg", "-i", str(resolved), "-af", "ebur128=peak=true", "-f", "null", "-"],
             capture_output=True,
-            text=True,
+            # FFmpeg includes the input path in its UTF-8 diagnostics on Windows.
+            encoding="utf-8",
+            errors="replace",
         )
         m_i = re.search(r"Integrated loudness:\s*\n\s*I:\s*([-0-9.]+)\s*LUFS", ebur.stderr)
         m_p = re.search(r"True peak:\s*\n\s*Peak:\s*([-0-9.]+)\s*dBFS", ebur.stderr)
