@@ -1,12 +1,27 @@
-# sfx-tagger
+# SFX Tagger
 
-**Offline-first, open-source sound design CLI for video editors, creators, and AI coding agents.**
+**Sound design for video, from the command line.** Search your local effects, layer sounds against picture, and export 24-bit stems. Check the rendered audio against the timeline within one video frame.
 
-Turn any local SFX folder into a searchable, UCS-tagged audio index — then plan, mix, spatially pan, synthesize, QA, and export 24-bit per-role stems directly from your terminal. Zero API keys, zero subscriptions, zero cloud uploads.
+[![SFX Tagger demo showing a folder scan, a sound brief, layered waveforms, stereo panning and stem export](docs/demo/sfx-tagger-preview.jpg)](https://github.com/yuvacreator/sfx-tagger/releases/download/v0.7.1/sfx-tagger-30s.mp4)
+
+[**Download the 30-second demo with sound**](https://github.com/yuvacreator/sfx-tagger/releases/download/v0.7.1/sfx-tagger-30s.mp4) · [Try the silent clip](#try-the-demo) · [Install](#install) · [Latest release](https://github.com/yuvacreator/sfx-tagger/releases/latest)
+
+Listen on headphones at 15–17 seconds. The sound follows the violet ball as it crosses the screen. The launch mix uses hand-timed cues, local effects, and a separate music track.
 
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Offline First](https://img.shields.io/badge/mode-offline--first-orange)
+
+## Try the demo
+
+After [installing SFX Tagger and FFmpeg](#install), save the [silent MP4](https://github.com/yuvacreator/sfx-tagger/releases/download/v0.7.1/sfx-tagger-test.mp4) and [demo-cues.json](https://raw.githubusercontent.com/yuvacreator/sfx-tagger/main/docs/demo/demo-cues.json) in one folder. Run these commands there. The procedural engine generates the effects locally, so you can try the workflow without a sound library.
+
+```sh
+sfx-tagger quick sfx-tagger-test.mp4 --engine procedural --style tech-promo --cues demo-cues.json -o demo.json --role-stems stems --render demo.mp4
+sfx-tagger qa demo.mp4 --plan demo.json --role-stems stems --strict --json
+```
+
+The test uses 18 cue points. Listen for one consistent sound across the three folder cards, then a second group for the four stem rows. The generated mix will sound different from the finished launch video. On v0.7.1 the local test measured 22 layers with zero failures and zero unknowns.
 
 ## UI sequences and motion levels in v0.7.1
 

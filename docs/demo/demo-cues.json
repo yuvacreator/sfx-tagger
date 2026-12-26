@@ -1,0 +1,20 @@
+[
+  {"time_ms": 1810, "type": "pip_move", "direction": "left", "layers": 1},
+  {"time_ms": 2700, "type": "pip_in", "group": "files"},
+  {"time_ms": 2990, "type": "pip_in", "group": "files"},
+  {"time_ms": 3280, "type": "pip_in", "group": "files"},
+  {"time_ms": 11360, "type": "zoom", "layers": 1},
+  {"time_ms": 12000, "type": "reveal", "layers": 4},
+  {"time_ms": 12410, "type": "zoom", "layers": 1},
+  {"time_ms": 14940, "type": "pip_move", "direction": "right", "layers": 1},
+  {"time_ms": 15960, "type": "pip_move", "direction": "left", "layers": 1},
+  {"time_ms": 16980, "type": "pip_move", "direction": "right", "layers": 1},
+  {"time_ms": 20410, "type": "zoom", "layers": 1},
+  {"time_ms": 21360, "type": "zoom", "layers": 1},
+  {"time_ms": 22840, "type": "pip_in", "group": "stems"},
+  {"time_ms": 23330, "type": "pip_in", "group": "stems"},
+  {"time_ms": 23820, "type": "pip_in", "group": "stems"},
+  {"time_ms": 24310, "type": "pip_in", "group": "stems"},
+  {"time_ms": 26510, "type": "zoom", "layers": 1},
+  {"time_ms": 27070, "type": "reveal", "layers": 2}
+]
