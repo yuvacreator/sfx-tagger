@@ -19,6 +19,12 @@ def evaluate(plan, truth, tolerance):
             hits += 1
             i += 1
     counts = Counter(l.get("audio_id") or l["path"] for l in layers)
+    groups = Counter(
+        (l["ui_sequence"], l.get("audio_id") or l["path"])
+        for l in layers
+        if l.get("ui_sequence")
+    )
+    intentional = sum(n - 1 for n in groups.values())
     return {
         "matched": hits,
         "missed": len(expected) - hits,
@@ -26,5 +32,7 @@ def evaluate(plan, truth, tolerance):
         "precision": hits / len(proposed) if proposed else None,
         "recall": hits / len(expected) if expected else None,
         "repeat_uses": len(layers) - len(counts),
+        "group_reuses": intentional,
+        "other_reuses": len(layers) - len(counts) - intentional,
         "tolerance_ms": tolerance,
     }

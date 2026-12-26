@@ -15,6 +15,7 @@ import numpy as np
 
 from .brief import BriefPolicy, item_fails_recognizable_guard, item_violates_exclusions
 from .elements import MATERIAL_KEYWORDS, normalize_input_to_elements
+from .groups import mark_groups
 from .index import STYLE_PROFILES
 from .preferences import preference_adjustment
 from .schema import ensure_schema_v2, pin_plan_assets
@@ -384,6 +385,11 @@ def _place(
         brief_trim = 0.0
 
     effective_level = level + cue.get("gain_db", 0) + brief_trim - (2 if style == "podcast" else 0)
+    if role == "motion" and "gain_db" not in cue and "crest_factor_db" in item:
+        # Peak matching alone leaves dense sweeps louder than sparse ones.
+        crest = item["crest_factor_db"]
+        trim = max(-4.0, min(2.5, (crest - 15.0) * 0.65))
+        effective_level += trim
     gain = min(9, effective_level - item.get("peak_db", 0))
 
     pan_mid, pan_start, pan_end, pan_direction = _resolve_layer_pan(role, cue)
@@ -467,6 +473,7 @@ def _choose(
     reference=None,
     frequencies=(),
     skip_notes: Optional[List[str]] = None,
+    group_take=None, previous_group_take=None,
 ):
     families = ROLES[role][0]
     allowed = STYLE_PROFILES[style]["allowed"]
@@ -575,6 +582,24 @@ def _choose(
             skip_notes.append(f"No eligible {role} sound matching style={style}/exclusions for {cue['type']}")
         return None, None, []
 
+    # Rank after all hard filters. Preserve the raw fit score and threshold.
+    if cue.get("ui_sequence") and role == "tap":
+        ui = [c for c in candidates if c[3]["category"] == "ui_pop" or
+              re.search(r"click|button|tick|tap", c[3]["filename"], re.I)]
+        if not ui:
+            return None, None, []
+        candidates = ui
+        if group_take:
+            candidates = [c for c in ui if c[2] == group_take] or ui
+        elif previous_group_take:
+            candidates = [c for c in ui if c[2] != previous_group_take] or ui
+    if role in {"motion", "air"} and "slide" not in cue_hints:
+        non_slides = [c for c in candidates if not re.search(r"\bslid(?:e|ing)\b", c[3]["filename"], re.I)]
+        candidates = non_slides or candidates
+    if role == "motion":
+        sweeps = [c for c in candidates if re.search(r"who+sh|woosh|swish|swoosh", c[3]["filename"], re.I)]
+        if cue["type"] == "zoom" or (cue["type"] == "pip_move" and mat in {"air", "neutral", "digital"}):
+            candidates = sweeps or candidates
     candidates.sort(key=lambda candidate: candidate[:2])
     alts: List[Dict] = []
     seen_alt_keys: Set[str] = set()
@@ -691,6 +716,9 @@ def build_layered_plan(
     if not normalized_cues:
         warnings.append("No timed events found. Supply --cues or try --auto-motion.")
 
+    mark_groups(normalized_cues)
+    group_takes = {}
+    previous_group_take = None
     sweep_index = 0
 
     for i, cue in enumerate(normalized_cues):
@@ -725,8 +753,28 @@ def build_layered_plan(
 
         gap = normalized_cues[i + 1]["time_ms"] - cue["time_ms"] if i + 1 < len(normalized_cues) else total
 
+        sequence = cue.get("ui_sequence")
+        # Reuse the first eligible tap. If a library lacks UI, keep the normal recipe.
+        if sequence:
+            key, layer, _ = _choose(
+                pool, "tap", cue, total, _role_max_length("tap", 210, brief_policy),
+                style, Counter(), set(), selected, policy=brief_policy,
+                max_score=max_fit_score, preferences=preferences, reference=reference,
+                group_take=group_takes.get(sequence), previous_group_take=previous_group_take,
+            )
+            if layer:
+                if sequence not in group_takes:
+                    used[key] += 1
+                group_takes[sequence] = previous_group_take = key
+                layer.update(cue_index=i, ui_sequence=sequence)
+                layers.append(layer)
+                coverage_by_event[ev_id]["chosen_layers"].append(layer["layer_id"])
+                recent = {key}
+                continue
         for role in RECIPES[cue["type"]][:count]:
             length = _role_max_length(role, gap, brief_policy)
+            if role == "motion" and cue["type"] in {"pip_move", "pip_in"} and not (brief_policy and brief_policy.tail == "long"):
+                length = min(length, 340)
             key, layer, _ = _choose(
                 pool, role, cue, total, length, style, used, recent, selected,
                 policy=brief_policy, max_score=max_fit_score,

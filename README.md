@@ -8,6 +8,22 @@ Turn any local SFX folder into a searchable, UCS-tagged audio index — then pla
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Offline First](https://img.shields.io/badge/mode-offline--first-orange)
 
+## UI sequences and motion levels in v0.7.1
+
+Give adjacent cards a shared group. For example, use these cues with `plan --cues cards.json`.
+
+```json
+[
+  {"time_ms": 2700, "type": "pip_in", "group": "files"},
+  {"time_ms": 2990, "type": "pip_in", "group": "files"},
+  {"time_ms": 3280, "type": "pip_in", "group": "files"}
+]
+```
+
+Adjacent panel, icon, button, chart and paper cues can also group by type. A new group, material, phase, event type or gap over 700 ms starts a new sequence. A sequence uses one eligible UI take across its entries. The next sequence prefers a different eligible take. Attacks within 120 ms still share a single priority slot. If no UI take fits, the standard recipe applies. The benchmark retains raw repeat counts and splits out intentional group reuse.
+
+Director can infer stacked rows from motion tracks. This heuristic can miss overlapping cards or mistake unrelated movement for a sequence. Explicit cue groups give more control. Motion cues prefer sweeps over slides. Director measures the loudest 80 ms of the trimmed motion take for bounded gain correction. Explicit cue gain overrides automatic leveling. Existing saved plans keep their original mix.
+
 ## Director preview in v0.7.0
 
 Install FFmpeg and the optional vision extra from the repository. Apple Vision uses the local Swift toolchain on macOS. Other platforms use OpenCV motion and cuts. Use `--motion-only` to skip Swift.

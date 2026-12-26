@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from .elements import MATERIAL_KEYWORDS
+from .groups import row_tracks
 
 
 def speech(audio, t):
@@ -97,7 +98,14 @@ def propose(v, a):
     for c in v["cameras"]:
         if abs(c["zoom"]) > 0.017:
             add(c["ms"], "zoom", 0.78)
+    rows = row_tracks(v)
     for t in v["tracks"]:
+        if id(t) in rows:
+            add(t["ms"], "pip_in", 0.88, "center", t)
+            candidates[-1].update(
+                group=rows[id(t)], object_type="panel", material="digital", layers=1
+            )
+            continue
         if t["frames"] < 4 or t["travel"] < 0.06 or t["support"] < 3:
             continue
         score = (
@@ -124,9 +132,23 @@ def propose(v, a):
             reason = "weak motion or dialogue"
         elif any(abs(ms - t) < 65 and t not in grid for t in a["transients"]):
             reason = "existing attack"
-        elif any(abs(ms - c["time_ms"]) < 450 for c in chosen):
+        elif any(
+            abs(ms - c["time_ms"]) < 450
+            and (not cue.get("group") or cue["group"] != c.get("group"))
+            for c in chosen
+        ):
             reason = "near stronger event"
-        elif sum(abs(ms - c["time_ms"]) < 2000 for c in chosen) >= 3:
+        elif (
+            not cue.get("group")
+            and len(
+                {
+                    c.get("group", c["time_ms"])
+                    for c in chosen
+                    if abs(ms - c["time_ms"]) < 2000
+                }
+            )
+            >= 3
+        ):
             reason = "density limit"
         if reason:
             skipped.append({"ms": ms, "reason": reason})

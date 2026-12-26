@@ -78,6 +78,23 @@ def collision(a, b):
     )
 
 
+def balance_motion(take, trim_db=0):
+    """Correct the loudest 80 ms of the actual cut with bounded gain and peak reserve."""
+    wave = decode(take["path"], take["trim_start_ms"], take["trim_end_ms"])
+    if not wave.size:
+        return
+    power = np.cumsum(np.r_[0.0, wave.astype(float) ** 2])
+    n = min(len(wave), 1280)
+    rms = float(np.sqrt(np.max(power[n:] - power[:-n]) / n))
+    peak = float(np.max(np.abs(wave)))
+    if rms < 1e-6 or peak < 1e-6:
+        return
+    target = min(-22 + trim_db - 20 * np.log10(rms), -10 - 20 * np.log10(peak))
+    gain = float(np.clip(target, take["gain_db"] - 4, min(9, take["gain_db"] + 2.5)))
+    take["gain_db"] = round(gain, 2)
+    take["volume"] = round(10 ** (take["gain_db"] / 20), 6)
+
+
 def optimize(plan, audio, report, items):
     from .index import _cosine
 
@@ -89,9 +106,17 @@ def optimize(plan, audio, report, items):
     }
     report["embedded_assets"] = len(embeddings)
     # Each path carries recent sounds plus decisions across the entire edit.
+    sequences = {l["event_id"]: l.get("ui_sequence") for l in plan["layers"]}
     beam = [(0, [], [])]
     for layer in plan["layers"]:
+        cue = plan["cues"][layer["cue_index"]] if "cue_index" in layer else {}
+        if layer["role"] == "motion" and "gain_db" not in cue:
+            for take in [layer] + layer["alternatives"]:
+                balance_motion(take, (plan.get("brief") or {}).get("gain_trim_db", 0))
         options = [preview(t) for t in layer["alternatives"]]
+        if layer.get("ui_sequence"):
+            # Planner has checked this take for every member. Keep alternate takes editable.
+            options = options[:1]
         expanded = []
         for cost, history, choices in beam:
             for k, p in enumerate(options):
@@ -105,6 +130,11 @@ def optimize(plan, audio, report, items):
                 if report["device"] == "phone":
                     penalty += float(spec[:2] @ spec[:2]) * 1.5
                 for age, (ev, q) in enumerate(reversed(history), 1):
+                    if (
+                        layer.get("ui_sequence")
+                        and sequences.get(ev) == layer["ui_sequence"]
+                    ):
+                        continue
                     if key == q[0]:
                         penalty += 4 / age
                     elif (
@@ -146,7 +176,9 @@ def optimize(plan, audio, report, items):
                 "take": k,
                 "voice": voice,
                 "compared": len(layer["alternatives"]),
-                "reason": "masking or repetition"
+                "reason": "shared UI sequence"
+                if layer.get("ui_sequence")
+                else "masking or repetition"
                 if not k
                 else "fit, spectral overlap and recent usage",
             }
