@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
 from pathlib import Path
 from typing import List, Optional
 
@@ -16,7 +17,7 @@ from .mcp_server import serve_stdio
 from .planner import build_layered_plan, export_cue_csv, render_plan
 from .preferences import load_preferences, record_preference, set_preferences_enabled
 from .project import export_shareable_preset, load_plan, save_plan, set_lock, swap_take
-from .providers import make_sound
+from .providers import make_sound, synthesize_procedural_sfx
 from .qa import measure_media_qa, run_doctor
 from .reference import extract_reference_profile
 from .repair import run_auto_repair
@@ -92,6 +93,10 @@ def build_parser() -> argparse.ArgumentParser:
         plan_p.add_argument("-o", "--output", type=Path, default=Path("mix_plan.json"))
         plan_p.add_argument("--layers", type=int, choices=range(1, 6))
         plan_p.add_argument("--cues", type=Path)
+        plan_p.add_argument("--director", action="store_true", help="Context-aware cues and take comparison")
+        plan_p.add_argument("--device", choices=["full", "phone"], default="full")
+        plan_p.add_argument("--motion-only", action="store_true", help="Skip Apple Vision")
+        plan_p.add_argument("--whisper-weights", type=Path, help="Optional local Whisper checkpoint")
         plan_p.add_argument("--auto-motion", action="store_true")
         plan_p.add_argument("--max-fit-score", type=float, default=None)
         plan_p.add_argument("--dialogue", type=Path, default=None)
@@ -153,6 +158,11 @@ def build_parser() -> argparse.ArgumentParser:
     serve_p.add_argument("plan", type=Path)
     serve_p.add_argument("--port", type=int, default=8765)
 
+    bench = sub.add_parser("benchmark", help="Compare audible planned events with editor timings")
+    bench.add_argument("plan", type=Path)
+    bench.add_argument("truth", type=Path)
+    bench.add_argument("--tolerance-ms", type=int, default=33)
+
     qa_p = sub.add_parser("qa", help="Run strict decoded LUFS, true-peak (dBTP), clipping & 1-frame sync QA.")
     qa_p.add_argument("media", type=Path)
     qa_p.add_argument("--plan", type=Path, default=None)
@@ -179,6 +189,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "benchmark":
+        from .benchmark import evaluate
+        print(json.dumps(evaluate(json.loads(args.plan.read_text(encoding="utf-8")),
+                                  json.loads(args.truth.read_text(encoding="utf-8")), args.tolerance_ms), indent=2))
+        return 0
 
     if args.command == "scan":
         payload = scan_directory(args.directory, output_path=args.output, use_ai=args.ai)
@@ -255,14 +271,46 @@ def main(argv: Optional[List[str]] = None) -> int:
         layers_override = policy.max_layers_override if policy else args.layers
         ref_profile = extract_reference_profile(args.reference) if args.reference else None
         prefs = load_preferences(args.prefs) if args.prefs else None
-        data = load_index(args.index)
+        if args.engine == "procedural":
+            data = {"items": []}
+        elif args.engine == "hybrid" and not args.index.exists() and args.index == Path("sfx_index.json"):
+            data = {"items": []}
+        else:
+            data = load_index(args.index)
+        if args.engine != "library":
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            bank = Path(tempfile.mkdtemp(prefix="sfx-bank-", dir=args.output.parent))
+            for offset, (kind, name, seconds) in enumerate([
+                ("whoosh", "whoosh", 0.45), ("whoosh", "air_whoosh", 0.23),
+                ("impact", "impact", 0.65), ("impact", "sub_hit", 0.32),
+                ("riser", "riser", 0.74), ("cut", "cut", 0.12),
+                ("cut", "cut_short", 0.08), ("ui_pop", "pop", 0.12),
+            ]):
+                if policy and (kind in policy.excluded_categories or name in policy.excluded_tokens):
+                    continue
+                item = synthesize_procedural_sfx(kind, seconds, bank / (name + ".wav"),
+                                                 seed=(args.seed + offset) % (2**32))
+                item["fallback_only"] = args.engine == "hybrid"
+                data["items"].append(item)
         cues = json.loads(args.cues.read_text(encoding="utf-8")) if args.cues else None
+        if args.director:
+            from .director import analyze
+            from .critic import optimize
+            cues, audio, report = analyze(args, cues)
+        elif args.motion_only or args.whisper_weights or args.device != "full":
+            parser.error("Director options require --director")
         plan = build_layered_plan(
             args.video, data, style=style, exclude_synthetic=not args.include_synthetic,
             layers_per_beat=layers_override, cues=cues,
             auto_motion=args.auto_motion or (args.command == "quick"),
             brief_policy=policy, max_fit_score=args.max_fit_score,
+            preferences=prefs, reference=ref_profile,
         )
+        if args.director:
+            optimize(plan, audio, report, data["items"])
+            plan["director"] = report
+            if args.explain:
+                print(json.dumps(report, indent=2))
         plan["seed"] = args.seed
         plan["engine"] = args.engine
         if ref_profile:
@@ -272,7 +320,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         pin_plan_assets(plan)
         plan = ensure_schema_v2(plan)
 
-        inputs = {path.resolve() for path in (args.video, args.index, args.cues, args.dialogue) if path is not None}
+        inputs = {path.resolve() for path in (args.video, args.index, args.cues, args.dialogue, args.whisper_weights, args.reference, args.prefs) if path is not None}
         inputs.update(Path(item["path"]).resolve() for item in data["items"])
         outputs = [path.resolve() for path in (args.output, args.export_csv, args.render, args.stem_wav, args.studio) if path]
         if inputs.intersection(outputs) or len(set(outputs)) != len(outputs):

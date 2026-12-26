@@ -72,6 +72,14 @@ def scan_directory(
         except Exception as exc:  # pragma: no cover - defensive per-file isolation
             errors.append({"path": str(audio_path), "error": str(exc)})
 
+    # Identical decoded audio can have conflicting names across packs.
+    # Retain a descriptive label and preserve all original paths as aliases.
+    unique = {}
+    for item in sorted(items, key=lambda row: -len(row["filename"])):
+        original = unique.setdefault(item["audio_id"], item)
+        if original is not item:
+            original.setdefault("aliases", []).append(item["path"])
+    items = sorted(unique.values(), key=lambda row: row["path"])
     payload = {
         "version": INDEX_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -121,7 +129,7 @@ def find_similar(
 
     scored = []
     for item in index_data.get("items", []):
-        if Path(item["path"]).resolve() == resolved:
+        if item.get("audio_id") == ref_analysis.audio_id or Path(item["path"]).resolve() == resolved:
             continue
         if profile and item.get("category", "") not in profile["allowed"]:
             continue
@@ -193,6 +201,7 @@ def search_index(
         haystack = " ".join(
             [
                 item.get("filename", "").lower(),
+                " ".join(Path(alias).name.lower() for alias in item.get("aliases", [])),
                 cat.lower(),
                 item.get("ucs_cat_id", "").lower(),
                 item.get("brightness", "").lower(),

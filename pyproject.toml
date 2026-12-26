@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sfx-tagger"
-version = "0.6.0"
+version = "0.7.0"
 description = "Offline-first SFX CLI for video editors & AI agents: dynamic L-R stereo panning, motion-direction detection, 3-anchor FFmpeg sync, dialogue-safe mixing, 24-bit stems, CPU synthesis, strict 1-frame QA, Browser Studio & MCP."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -24,6 +24,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+vision = ["opencv-python-headless>=4.8"]
 ai = [
   "torch>=2.1.0",
   "transformers>=4.40.0",

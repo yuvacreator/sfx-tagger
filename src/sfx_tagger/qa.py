@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -76,29 +77,93 @@ def _decode_pcm_stats(media_path: Path) -> Dict:
     return {"mono_correlation": corr, "clipped_samples": clipped, "decoded": True}
 
 
-def _measure_stem_onset_ms(stem_path: Path, expected_start_ms: int, window_ms: int = 250) -> Optional[float]:
+def _decode_stem(stem_path: Path) -> np.ndarray:
     try:
         raw = subprocess.check_output(
             ["ffmpeg", "-v", "error", "-i", str(stem_path), "-ac", "1", "-ar", "48000", "-f", "f32le", "-"]
         )
     except subprocess.CalledProcessError:
+        return np.empty(0)
+    return np.frombuffer(raw, dtype="<f4")
+
+
+def _template_start(samples, layer, expected_ms):
+    """Measure the actual placement of a trimmed clip, including its quiet attack."""
+    from .planner import render_role_stems
+
+    span = (layer["trim_end_ms"] - layer["trim_start_ms"]) / layer.get("rate", 1)
+    if not 0 < span <= 30000:
         return None
-    samples = np.frombuffer(raw, dtype="<f4")
-    if samples.size == 0:
+    with tempfile.TemporaryDirectory() as folder:
+        isolated = dict(layer, start_ms=0, user_offset_ms=0)
+        plan = {"layers": [isolated], "duration_sec": span / 1000}
+        try:
+            path = render_role_stems(plan, Path(folder))[0]
+            template = _decode_stem(path).astype(float)
+        except (OSError, subprocess.CalledProcessError, RuntimeError):
+            return None
+    energy = np.dot(template, template)
+    if energy < 1e-7:
         return None
-    s_idx = max(0, int((expected_start_ms - window_ms) * 48))
-    e_idx = min(samples.size, int((expected_start_ms + window_ms) * 48))
-    win = np.abs(samples[s_idx:e_idx])
-    if win.size == 0:
+    left = max(0, round((expected_ms - 250) * 48))
+    right = min(len(samples), round((expected_ms + 250) * 48) + len(template))
+    segment = samples[left:right].astype(float)
+    size = len(template)
+    if len(segment) < size:
         return None
-    peak = float(np.max(win))
-    if peak < 1e-4:
+    # Normalized cross-correlation avoids favoring a louder neighboring hit.
+    n = 1 << (len(segment) + size - 1).bit_length()
+    cross = np.fft.irfft(np.fft.rfft(segment, n) * np.fft.rfft(template, n).conj(), n)
+    sums = np.cumsum(np.r_[0., segment ** 2])
+    power = sums[size:] - sums[:-size]
+    scores = cross[:len(power)] / np.sqrt(np.maximum(power * energy, 1e-20))
+    best = float(np.max(scores))
+    if not np.isfinite(best) or best < 0.65:
         return None
-    gate = max(1e-4, peak * 0.008)
-    hits = np.flatnonzero(win >= gate)
-    if hits.size == 0:
-        return None
-    return round((s_idx + int(hits[0])) / 48.0, 2)
+    # Repeated identical clips can have equal peaks in overlapping windows.
+    peaks = np.flatnonzero(scores >= best - 1e-7)
+    peak = int(peaks[np.argmin(np.abs(peaks + left - expected_ms * 48))])
+    return round((left + peak) / 48, 2)
+
+
+def _detect_stem_onsets_ms(samples: np.ndarray) -> np.ndarray:
+    magnitude = np.abs(samples)
+    audible = np.flatnonzero(magnitude >= 1e-4)
+    if audible.size == 0:
+        return np.empty(0)
+
+    # Require 10 ms of quiet between events so waveform zero crossings
+    # do not become new onsets. Gate each event by its own peak.
+    breaks = np.flatnonzero(np.diff(audible) > 480) + 1
+    onsets = []
+    for event in np.split(audible, breaks):
+        levels = magnitude[event]
+        gate = max(1e-4, float(levels.max()) * 0.008)
+        onsets.append(event[np.argmax(levels >= gate)])
+    return np.asarray(onsets) / 48.0
+
+
+def _match_stem_onsets(
+    samples: np.ndarray, anchors: List[tuple[int, float]], window_ms: int = 250
+) -> Dict[int, float]:
+    onsets = _detect_stem_onsets_ms(samples)
+    candidates = []
+    for layer_index, expected_ms in anchors:
+        start = onsets.searchsorted(expected_ms - window_ms)
+        stop = onsets.searchsorted(expected_ms + window_ms, side="right")
+        for onset_index in range(start, stop):
+            distance_ms = abs(onsets[onset_index] - expected_ms)
+            candidates.append((distance_ms, layer_index, onset_index))
+
+    # Resolve closest pairs first so a neighboring layer cannot claim an
+    # onset that is a better match for the layer it belongs to.
+    matches: Dict[int, float] = {}
+    used_onsets = set()
+    for _, layer_index, onset_index in sorted(candidates):
+        if layer_index not in matches and onset_index not in used_onsets:
+            matches[layer_index] = round(float(onsets[onset_index]), 2)
+            used_onsets.add(onset_index)
+    return matches
 
 
 def measure_media_qa(
@@ -177,7 +242,9 @@ def measure_media_qa(
         for cov in plan.get("coverage", []):
             if not cov.get("chosen_layers"):
                 skipped_events += 1
-        for lyr in plan.get("layers", []):
+        anchors_by_stem: Dict[Path, List[tuple[int, float]]] = {}
+        active_layers = []
+        for layer_index, lyr in enumerate(plan.get("layers", [])):
             if lyr.get("muted"):
                 skipped_events += 1
                 continue
@@ -185,44 +252,53 @@ def measure_media_qa(
             role = lyr.get("role", "")
             candidate_stem = (role_stems_dir / f"stem_{role}.wav") if role_stems_dir else stem_wav
             if candidate_stem is not None and candidate_stem.is_file():
-                measured_ms = _measure_stem_onset_ms(candidate_stem, int(round(expected_start)))
-                if measured_ms is None:
-                    entry = {
-                        "layer_id": lyr.get("layer_id"),
-                        "role": role,
-                        "status": "unknown",
-                        "expected_start_ms": expected_start,
-                        "measured_start_ms": None,
-                        "drift_ms": None,
-                    }
-                    sync_checks.append(entry)
-                    unknown_checks.append(entry)
+                anchors_by_stem.setdefault(candidate_stem, []).append((layer_index, expected_start))
+            active_layers.append((layer_index, lyr, role, expected_start))
+
+        measured_onsets: Dict[int, float] = {}
+        for stem, anchors in anchors_by_stem.items():
+            samples = _decode_stem(stem)
+            fallback = []
+            matches = []
+            for index, expected in anchors:
+                layer = plan["layers"][index]
+                if (role_stems_dir and {"trim_start_ms", "trim_end_ms", "volume", "path"} <= layer.keys()
+                        and re.fullmatch(r"[a-zA-Z0-9_-]+", layer["role"])
+                        and Path(layer["path"]).is_file()):
+                    start = _template_start(samples, layer, expected)
+                    if start is not None:
+                        matches.append((abs(start - expected), index, start))
                 else:
-                    drift_ms = round(abs(measured_ms - expected_start), 2)
-                    ok = drift_ms <= frame_ms
-                    entry = {
-                        "layer_id": lyr.get("layer_id"),
-                        "role": role,
-                        "status": "pass" if ok else "fail",
-                        "expected_start_ms": expected_start,
-                        "measured_start_ms": measured_ms,
-                        "drift_ms": drift_ms,
-                        "within_one_frame": ok,
-                    }
-                    sync_checks.append(entry)
-                    if not ok:
-                        sync_failures.append(entry)
-            else:
-                entry = {
-                    "layer_id": lyr.get("layer_id"),
-                    "role": role,
-                    "status": "unknown",
-                    "expected_start_ms": expected_start,
-                    "measured_start_ms": None,
-                    "drift_ms": None,
-                }
-                sync_checks.append(entry)
+                    fallback.append((index, expected))
+            claimed = set()
+            for _, index, start in sorted(matches):
+                if start not in claimed:
+                    measured_onsets[index] = start
+                    claimed.add(start)
+            if fallback:
+                for index, start in _match_stem_onsets(samples, fallback).items():
+                    if start not in claimed:
+                        measured_onsets[index] = start
+
+        for layer_index, lyr, role, expected_start in active_layers:
+            measured_ms = measured_onsets.get(layer_index)
+            entry = {
+                "layer_id": lyr.get("layer_id"),
+                "role": role,
+                "status": "unknown",
+                "expected_start_ms": expected_start,
+                "measured_start_ms": measured_ms,
+                "drift_ms": None,
+            }
+            if measured_ms is None:
                 unknown_checks.append(entry)
+            else:
+                drift_ms = round(abs(measured_ms - expected_start), 2)
+                ok = drift_ms <= frame_ms
+                entry.update(status="pass" if ok else "fail", drift_ms=drift_ms, within_one_frame=ok)
+                if not ok:
+                    sync_failures.append(entry)
+            sync_checks.append(entry)
 
     if sync_failures:
         warnings.append(f"{len(sync_failures)} layer(s) exceeded ±1 frame ({frame_ms:.2f}ms) sync tolerance.")

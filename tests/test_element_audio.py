@@ -203,3 +203,17 @@ def test_shareable_preset_excludes_private_paths(tmp_path: Path) -> None:
     assert "/Users/" not in text
     assert "private.mp4" not in text
     assert preset["excluded_tokens"] == ["pop"]
+
+
+def test_later_high_priority_attack_wins(monkeypatch) -> None:
+    monkeypatch.setattr(planner, "probe_video_duration", lambda _: 4.0)
+    cues = [
+        {"type": "cut", "time_ms": 1000, "priority": 2},
+        {"type": "cut", "time_ms": 1100, "priority": 5},
+        {"type": "cut", "time_ms": 1220, "priority": 5},
+        {"type": "cut", "time_ms": 1221, "priority": 3},
+    ]
+    plan = planner.build_layered_plan(Path("v.mp4"), _sample_index(), cues=cues)
+    assert [layer["beat_ms"] for layer in plan["layers"]] == [1100, 1221]
+    assert not plan["coverage"][0]["chosen_layers"]
+    assert plan["coverage"][0]["skipped_reason"] == "grouped_with_higher_priority_event"

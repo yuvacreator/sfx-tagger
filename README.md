@@ -8,6 +8,25 @@ Turn any local SFX folder into a searchable, UCS-tagged audio index — then pla
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Offline First](https://img.shields.io/badge/mode-offline--first-orange)
 
+## Director preview in v0.7.0
+
+Install FFmpeg and the optional vision extra from the repository. Apple Vision uses the local Swift toolchain on macOS. Other platforms use OpenCV motion and cuts. Use `--motion-only` to skip Swift.
+
+```bash
+uv tool install --force --python 3.12 '.[vision]'
+sfx-tagger scan ./sounds -o sfx_index.json
+sfx-tagger quick clip.mp4 --director --brief "cinematic, no pops" --explain -o plan.json
+sfx-tagger benchmark plan.json contacts.json --tolerance-ms 33
+```
+
+Use a JSON list such as `[{"time_ms":800},{"time_ms":1000}]` for contacts. Benchmark counts each played cue once, compares timings with one-to-one matching and reports all repeated asset uses, including intentional reuse. Use strict QA on rendered role stems for measured audio sync.
+
+Director tracks motion relative to the camera, checks new titles at cuts and uses speech, faces, attention, material hints and existing attacks to prioritize or skip events. Regular attacks can shift motion by at most one frame. Pass `--cues` for authoritative timings. With the optional openai-whisper package installed, `--whisper-weights /path/to/small.pt` adds local dialogue hints. No checkpoint is downloaded by Director.
+
+A 12-path search compares short mono previews of up to three eligible takes per layer. It penalizes recent reuse, similar spectra or available CLAP embeddings, overlapping energy and cancellation. It can omit secondary automatic layers. Use `--device phone` to penalize bass-only candidates, `--prefs` for editor feedback and `--reference` for a statistical target. Inspect the director section of the plan for skipped events and take choices.
+
+Scores are heuristic. Fast cuts, subtle motion, ambiguous objects, speech estimates and music can mislead selection. Preview comparisons do not certify the final stereo mix, artistic intent or story continuity. Review before delivery. Long clips may need substantial memory and processing time.
+
 ---
 
 ## Why `sfx-tagger` Is Different

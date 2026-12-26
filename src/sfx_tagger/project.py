@@ -88,6 +88,7 @@ def swap_take(plan: Dict, target: str, role: Optional[str], take_number: int) ->
     for key in (
         "path",
         "filename",
+        "audio_id", "source_provider",
         "category",
         "ucs_cat_id",
         "start_ms",

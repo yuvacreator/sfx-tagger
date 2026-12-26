@@ -23,7 +23,7 @@ def extract_reference_profile(reference_path: Path) -> Dict:
     dur_sec = max(0.05, samples.size / float(sr))
     hop = int(sr * 0.02)  # 20ms frames
     n_frames = max(1, samples.size // hop)
-    frames = samples[: n_frames * hop].reshape(n_frames, hop)
+    frames = np.pad(samples, (0, max(0, hop - samples.size)))[: n_frames * hop].reshape(n_frames, hop)
     rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
     max_rms = float(np.max(rms))
     mean_rms = float(np.mean(rms))
@@ -31,7 +31,7 @@ def extract_reference_profile(reference_path: Path) -> Dict:
 
     # Onset flux peaks approximate event density
     flux = np.maximum(0.0, np.diff(rms))
-    thresh = float(np.median(flux) + 2.5 * np.std(flux))
+    thresh = float(np.median(flux) + 2.5 * np.std(flux)) if flux.size else 0.0
     events = []
     min_gap_frames = int(0.25 / 0.02)
     last_f = -min_gap_frames

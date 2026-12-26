@@ -16,6 +16,7 @@ import numpy as np
 from .brief import BriefPolicy, item_fails_recognizable_guard, item_violates_exclusions
 from .elements import MATERIAL_KEYWORDS, normalize_input_to_elements
 from .index import STYLE_PROFILES
+from .preferences import preference_adjustment
 from .schema import ensure_schema_v2, pin_plan_assets
 from .vad import detect_speech_segments
 
@@ -59,9 +60,9 @@ def detect_scene_cuts(video_path: Path, threshold: float = 0.20) -> List[float]:
 
 def detect_motion_peaks(
     video_path: Path,
-    sample_fps: int = 4,
-    min_gap_sec: float = 1.6,
-    max_peaks: int = 12,
+    sample_fps: int = 12,
+    min_gap_sec: float = 0.45,
+    max_peaks: Optional[int] = None,
 ) -> List[float]:
     """Detect visual motion-energy peaks from downscaled grayscale frame differences."""
     if not video_path.is_file():
@@ -109,7 +110,7 @@ def detect_motion_peaks(
     for _, ts in candidates:
         if all(abs(ts - prev) >= min_gap_sec for prev in chosen):
             chosen.append(round(ts, 3))
-        if len(chosen) >= max_peaks:
+        if max_peaks is not None and len(chosen) >= max_peaks:
             break
     return sorted(chosen)
 
@@ -417,11 +418,37 @@ def _place(
         "pan_end": pan_end,
         "pan_direction": pan_direction,
         "category": item["category"],
+        "audio_id": item.get("audio_id"),
+        "source_provider": item.get("source_provider", "library"),
         "filename": item.get("filename", Path(item["path"]).name),
         "path": item["path"],
         "locked": False,
         "selected_take": 1,
     }
+
+
+# Concrete Foley needs picture intent even when its spectrum resembles air or a hit.
+_OBJECT_WORDS = {
+    "paper": {"paper", "page", "passport", "pencil"},
+    "metal": {"metal", "metallic", "clang"},
+    "glass": {"glass", "clink"},
+    "wood": {"wood", "wooden"},
+    "stamp": {"stamp"},
+    "fireworks": {"fireworks", "crackers"},
+    "radio": {"radio", "raido"},
+    "notification": {"message", "mesaage", "messsage", "notification"},
+    "comedy": {"boing", "laugh", "fart", "clown", "giggle"},
+}
+
+
+def _fits_picture(words, cue, hints):
+    intent = hints | {cue.get("material"), cue.get("object_type")}
+    if "passport" in intent:
+        intent.add("paper")
+    for material, tokens in _OBJECT_WORDS.items():
+        if words & tokens and not ({material, material + "_intent"} | tokens) & intent:
+            return False
+    return True
 
 
 def _choose(
@@ -436,11 +463,16 @@ def _choose(
     selected,
     policy: Optional[BriefPolicy] = None,
     max_score: Optional[float] = None,
+    preferences=None,
+    reference=None,
+    frequencies=(),
     skip_notes: Optional[List[str]] = None,
 ):
     families = ROLES[role][0]
     allowed = STYLE_PROFILES[style]["allowed"]
     cue_hints: Set[str] = set(cue.get("extra_hints", []))
+    if policy:
+        cue_hints.update(policy.material_prefs)
     mat = cue.get("material", "neutral")
     mat_words = set(MATERIAL_KEYWORDS.get(mat, ()))
     if policy and policy.material_prefs:
@@ -448,9 +480,16 @@ def _choose(
             mat_words.update(MATERIAL_KEYWORDS.get(pref, ()))
 
     candidates = []
+    fallback = []
     for item, words, family in pool:
         key = _identity(item)
         if key in selected or family not in families or family not in allowed:
+            continue
+        if not _fits_picture(words, cue, cue_hints):
+            continue
+        if role in ("action", "body", "lead", "air", "motion") and words & {"ui", "typing", "keyboard", "button", "pop"}:
+            continue
+        if role == "air" and words & {"bass", "heavy", "impact"}:
             continue
         # 1. Explicit brief exclusions apply to MAIN selections, ALTERNATIVES, and FALLBACKS.
         violated, _ = item_violates_exclusions(item, words, family, policy)
@@ -485,6 +524,16 @@ def _choose(
             + 1.5 * (key in recent)
             + used[key] * 0.35
         )
+        # Favor complementary layers over several hits in the same spectral band.
+        if centroid and any(abs(math.log2(centroid / hz)) < 0.35 for hz in frequencies):
+            score += 0.85
+        score += preference_adjustment(preferences, key)
+        if reference and centroid is not None and reference.get("confidence") != "low":
+            target_hz = reference.get("spectral_centroid_hz", 0)
+            if target_hz > 0:
+                score += min(1.25, abs(math.log2(max(1, centroid) / target_hz)) * 0.45)
+        if role in ("motion", "air", "lead", "action", "body") and words.intersection(FAMILY_WORDS[family]):
+            score -= 1.25
         # Editorial descriptor fit
         if role in ("motion", "tap", "lead"):
             score -= 0.8 * bool(words.intersection({"clean", "smooth", "soft", "tight", "tactile"}))
@@ -498,7 +547,7 @@ def _choose(
             score -= 0.7 * ("air" in words)
         # Material match bonus
         if mat_words and words.intersection(mat_words):
-            score -= 1.2
+            score -= 3.0 if mat in _OBJECT_WORDS else 1.2
         # Brief attack & tail shaping
         if policy is not None:
             if policy.attack == "soft":
@@ -516,7 +565,10 @@ def _choose(
 
         if max_score is not None and score > max_score:
             continue
-        candidates.append((score, item["path"], key, layer))
+        bucket = fallback if item.get("fallback_only") else candidates
+        bucket.append((score, item["path"], key, layer))
+
+    candidates = candidates or fallback
 
     if not candidates:
         if skip_notes is not None:
@@ -554,6 +606,8 @@ def build_layered_plan(
     auto_motion: bool = False,
     brief_policy: Optional[BriefPolicy] = None,
     max_fit_score: Optional[float] = None,
+    preferences: Optional[Dict] = None,
+    reference: Optional[Dict] = None,
 ) -> Dict:
     """Build an element-aware, cue-driven 1-5 layer SFX plan with coverage & 3 takes."""
     duration = probe_video_duration(video_path)
@@ -581,7 +635,7 @@ def build_layered_plan(
                     "confidence": 0.6,
                 }
                 for t in detect_motion_peaks(video_path)
-                if all(abs(t - cut) >= 0.6 for cut in cuts)
+                if all(abs(t - cut) >= 0.25 for cut in cuts)
             )
         raw_cues = [cue for cue in raw_cues if 0 <= cue["time_ms"] < total]
         all_phases, normalized_cues = normalize_input_to_elements(raw_cues, total)
@@ -609,8 +663,12 @@ def build_layered_plan(
         ):
             continue
         words = re.findall(r"[a-z]+", item.get("filename", path.name).lower())
-        pool.append((item, set(words), _editorial_family(words, item["category"])))
+        family = _editorial_family(words, item["category"])
+        if family == "ui_pop" and "click" in words and not {"pop", "bubble"}.intersection(words) and style == "cinematic":
+            family = "cut"
+        pool.append((item, set(words), family))
 
+    centroids = {_identity(item): item.get("spectral_centroid_hz") for item, _, _ in pool}
     used: Counter = Counter()
     recent: Set[str] = set()
     layers: List[Dict] = []
@@ -633,7 +691,6 @@ def build_layered_plan(
     if not normalized_cues:
         warnings.append("No timed events found. Supply --cues or try --auto-motion.")
 
-    dominant_attack_times: List[Tuple[int, int]] = []  # (beat_ms, priority)
     sweep_index = 0
 
     for i, cue in enumerate(normalized_cues):
@@ -666,18 +723,15 @@ def build_layered_plan(
         else:
             count = default_count
 
-        # Overlapping event conflict resolution: keep one dominant attack within 120ms.
-        has_dominant_overlap = any(abs(cue["time_ms"] - prev_t) <= 120 and prev_p >= cue.get("priority", 3) for prev_t, prev_p in dominant_attack_times)
         gap = normalized_cues[i + 1]["time_ms"] - cue["time_ms"] if i + 1 < len(normalized_cues) else total
 
         for role in RECIPES[cue["type"]][:count]:
-            if has_dominant_overlap and role in ("action", "tap"):
-                coverage_by_event[ev_id]["skipped_reason"] = "grouped_with_higher_priority_event"
-                continue
             length = _role_max_length(role, gap, brief_policy)
             key, layer, _ = _choose(
                 pool, role, cue, total, length, style, used, recent, selected,
                 policy=brief_policy, max_score=max_fit_score,
+                preferences=preferences, reference=reference,
+                frequencies=[centroids[k] for k in selected if centroids[k]],
             )
             if layer:
                 layer["cue_index"] = i
@@ -685,14 +739,28 @@ def build_layered_plan(
                 selected.add(key)
                 used[key] += 1
                 coverage_by_event[ev_id]["chosen_layers"].append(layer["layer_id"])
-                if role in ("action", "tap"):
-                    dominant_attack_times.append((cue["time_ms"], cue.get("priority", 3)))
             else:
                 warnings.append(f"{cue['time_ms']} ms: no eligible {role} sound for {cue['type']}")
                 if not coverage_by_event[ev_id]["chosen_layers"] and not coverage_by_event[ev_id]["skipped_reason"]:
                     coverage_by_event[ev_id]["skipped_reason"] = f"no_eligible_{role}_sound"
         recent = selected
 
+    # Resolve only playable attacks. Stable ties favor the earlier cue.
+    attacks = [layer for layer in layers if layer["role"] in ("action", "tap")]
+    attacks.sort(key=lambda layer: -normalized_cues[layer["cue_index"]]["priority"])
+    occupied: Set[int] = set()
+    rejected: Set[str] = set()
+    for layer in attacks:
+        cue = normalized_cues[layer["cue_index"]]
+        beat = cue["time_ms"]
+        if beat in occupied:
+            rejected.add(layer["layer_id"])
+            coverage = coverage_by_event[cue["event_id"]]
+            coverage["chosen_layers"].remove(layer["layer_id"])
+            coverage["skipped_reason"] = "grouped_with_higher_priority_event"
+        else:
+            occupied.update(range(beat - 120, beat + 121))
+    layers = [layer for layer in layers if layer["layer_id"] not in rejected]
     _apply_pre_drop_contrast(layers)
 
     for cue in normalized_cues:

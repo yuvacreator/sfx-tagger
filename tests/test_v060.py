@@ -116,6 +116,41 @@ def test_qa_fails_on_two_frame_drift_at_all_fps(tmp_path: Path, fps: int) -> Non
     assert len(report["sync_failures"]) == 1
 
 
+@pytest.mark.parametrize(
+    ("second_onset_ms", "second_status"),
+    [(1000, "pass"), (1067, "fail"), (None, "unknown")],
+)
+def test_qa_matches_distinct_onsets_for_same_role(
+    tmp_path: Path, second_onset_ms: int | None, second_status: str
+) -> None:
+    video = tmp_path / "video.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:d=2:r=30",
+         "-f", "lavfi", "-i", "sine=f=440:d=2:r=48000", str(video)],
+        check=True,
+    )
+    samples = np.zeros(96000, dtype=np.float32)
+    pulse = 0.5 * np.cos(2 * np.pi * 800 * np.arange(2400) / 48000)
+    for onset_ms in (800, second_onset_ms):
+        if onset_ms is not None:
+            start = onset_ms * 48
+            samples[start : start + len(pulse)] = pulse
+    _write_wav(tmp_path / "stem_action.wav", samples)
+    plan = {
+        "duration_sec": 2.0,
+        "layers": [
+            {"layer_id": "first", "role": "action", "start_ms": 800},
+            {"layer_id": "second", "role": "action", "start_ms": 1000},
+        ],
+    }
+
+    report = measure_media_qa(video, plan=plan, role_stems_dir=tmp_path, strict=True)
+    first, second = report["sync_checks"]
+    assert (first["measured_start_ms"], first["status"]) == (800, "pass")
+    assert (second["measured_start_ms"], second["status"]) == (second_onset_ms, second_status)
+    assert report["passed"] is (second_status == "pass")
+
+
 def test_qa_strict_fails_on_unknown_anchors(tmp_path: Path) -> None:
     video = tmp_path / "plain.mp4"
     subprocess.run(
@@ -310,3 +345,69 @@ def test_core_roles_centered_and_pre_drop_breath(monkeypatch) -> None:
     hero_ms = by_role["action"]["anchor_ms"]
     lead_end = by_role["lead"]["start_ms"] + (by_role["lead"]["trim_end_ms"] - by_role["lead"]["trim_start_ms"])
     assert lead_end <= hero_ms - 30
+
+
+@pytest.mark.parametrize("late_ms", [0, 67])
+def test_qa_respects_quiet_attack_and_actual_drift(tmp_path, late_ms):
+    samples = np.zeros(24000, dtype=np.float32)
+    samples[3600:] = np.random.default_rng(2).normal(0, 0.06, 20400)
+    path = tmp_path / "air.wav"
+    _write_wav(path, samples)
+    layer = dict(role="motion", path=str(path), start_ms=500, trim_start_ms=0,
+                 trim_end_ms=500, volume=0.5, layer_id="move")
+    plan = dict(duration_sec=2, layers=[layer])
+    stem = planner.render_role_stems(dict(plan, layers=[dict(layer, start_ms=500 + late_ms)]), tmp_path)[0]
+    report = measure_media_qa(stem, plan, role_stems_dir=tmp_path, strict=True)
+    assert report["sync_checks"][0]["drift_ms"] == late_ms
+    assert report["passed"] == (late_ms == 0)
+
+
+def test_generic_motion_rejects_unrelated_foley(monkeypatch):
+    monkeypatch.setattr(planner, "probe_video_duration", lambda _: 4.0)
+    names = ["Paper_Page_Turn", "radio", "Clean_Whoosh", "Message"]
+    items = [dict(path=name, filename=name, category="whoosh", duration_sec=0.4) for name in names]
+    plan = planner.build_layered_plan(Path("clip"), {"items": items}, cues=[dict(type="pip_move", time_ms=1000)])
+    assert [x["filename"] for x in plan["layers"][0]["alternatives"]] == ["Clean_Whoosh"]
+
+
+def test_reference_and_opt_in_preferences_affect_choice(monkeypatch):
+    monkeypatch.setattr(planner, "probe_video_duration", lambda _: 4.0)
+    items = [dict(path=name, filename=name, audio_id=name, category="whoosh",
+                  spectral_centroid_hz=hz, duration_sec=0.4) for name, hz in [("a", 500), ("b", 4000)]]
+
+    def choose(**options):
+        plan = planner.build_layered_plan(Path("clip"), {"items": items},
+                                          cues=[dict(type="pip_move", time_ms=1000)], **options)
+        return plan["layers"][0]["filename"]
+
+    assert choose() == "a"
+    assert choose(preferences={"approved": ["b"]}) == "b"
+    assert choose(reference={"spectral_centroid_hz": 4000}) == "b"
+
+
+def test_same_asset_repeated_in_overlapping_qa_windows(tmp_path):
+    source = tmp_path / "click.wav"
+    _write_wav(source, np.random.default_rng(3).normal(0, 0.1, 2400))
+    layers = [dict(role="tap", path=str(source), start_ms=ms, trim_start_ms=0,
+                   trim_end_ms=50, volume=0.5, layer_id=str(ms)) for ms in (800, 1000)]
+    plan = dict(duration_sec=2, layers=layers)
+    stem = planner.render_role_stems(plan, tmp_path)[0]
+    report = measure_media_qa(stem, plan, role_stems_dir=tmp_path, strict=True)
+    assert [x["measured_start_ms"] for x in report["sync_checks"]] == [800, 1000]
+
+
+@pytest.mark.parametrize("engine", ["procedural", "hybrid"])
+def test_generated_plan_uses_seed_and_honors_brief(tmp_path, monkeypatch, engine):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(planner, "probe_video_duration", lambda _: 3.0)
+    _write_wav(Path("input.wav"), np.zeros(144000))
+    Path("cues.json").write_text('[{"type":"reveal","time_ms":1200,"direction":"right"}]')
+    paths = []
+    for seed in (11, 12):
+        assert main(["plan", "input.wav", "--engine", engine, "--seed", str(seed),
+                     "--brief", "cinematic, no pops", "--cues", "cues.json"]) == 0
+        layers = json.loads(Path("mix_plan.json").read_text())["layers"]
+        assert len(layers) == 4
+        assert all(l["source_provider"] == "procedural" and "pop" not in l["filename"] for l in layers)
+        paths.append(Path(layers[0]["path"]))
+    assert paths[0].read_bytes() != paths[1].read_bytes()

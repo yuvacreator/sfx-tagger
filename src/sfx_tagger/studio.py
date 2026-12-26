@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, Set
@@ -73,6 +74,7 @@ HTML_TEMPLATE = """<!doctype html>
     <label class="btn">Relink Video <input id="videoFile" type="file" accept="video/*" hidden></label>
     <label class="btn">Relink Original <input id="origFile" type="file" accept="video/*,audio/*" hidden></label>
     <button id="modeToggle">Listening: Processed</button>
+    <button id="live" hidden>Live SFX</button>
     <button id="loopBtn">Loop: Off</button>
     <button id="undoBtn" disabled>Undo</button>
     <button id="redoBtn" disabled>Redo</button>
@@ -84,6 +86,7 @@ HTML_TEMPLATE = """<!doctype html>
 <div class="layout">
   <div class="panel">
     <video id="player" controls></video>
+    <output id="peak" class="meta" hidden></output>
     <div id="timeline" class="timeline" title="Click marker to jump with pre-roll"></div>
     <div class="meta" id="summary"></div>
     <div class="meta" id="coverageSummary"></div>
@@ -121,6 +124,108 @@ const redoBtn = document.getElementById("redoBtn");
 const modeToggle = document.getElementById("modeToggle");
 const loopBtn = document.getElementById("loopBtn");
 
+// Live audition uses the original picture plus individual local layers.
+const liveButton = document.getElementById("live");
+const buffers = new Map();
+let context;
+let meter;
+let peakLevel = 0;
+const peakOutput = document.getElementById("peak");
+function showPeak() {
+  if (!live) return;
+  const samples = new Float32Array(meter.fftSize);
+  meter.getFloatTimeDomainData(samples);
+  for (const value of samples) peakLevel = Math.max(peakLevel, Math.abs(value));
+  peakOutput.textContent = "Live SFX peak  " + (peakLevel ? (20 * Math.log10(peakLevel)).toFixed(1) + " dBFS" : "—");
+  if (!player.paused) requestAnimationFrame(showPeak);
+}
+player.addEventListener("playing", () => {
+  peakLevel = 0;
+  showPeak();
+});
+let live = false;
+let generation = 0;
+let playing = [];
+const mediaURL = path => "/media?path=" + encodeURIComponent(path);
+liveButton.hidden = !__SERVED__;
+
+function stopLayers() {
+  generation++;
+  playing.forEach(source => source.stop());
+  playing = [];
+}
+
+function scheduleMix() {
+  stopLayers();
+  if (!live || player.paused || player.seeking || player.muted) return;
+  const token = generation;
+  PLAN.layers.forEach(async (layer, index) => {
+    if (soloIdx === null ? layer.muted : index !== soloIdx) return;
+    try {
+      if (!buffers.has(layer.path)) {
+        buffers.set(layer.path, fetch(mediaURL(layer.path))
+          .then(response => response.arrayBuffer())
+          .then(bytes => context.decodeAudioData(bytes)));
+      }
+      const buffer = await buffers.get(layer.path);
+      if (generation !== token) return;
+      const rate = layer.rate || 1;
+      const start = (layer.start_ms + (layer.user_offset_ms || 0)) / 1000;
+      const span = (layer.trim_end_ms - layer.trim_start_ms) / (1000 * rate);
+      const elapsed = Math.max(0, player.currentTime - start);
+      if (elapsed >= span) return;
+      const when = context.currentTime + Math.max(0, start - player.currentTime) / player.playbackRate;
+      const end = when + (span - elapsed) / player.playbackRate;
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.playbackRate.value = rate * player.playbackRate;
+      const gain = context.createGain();
+      const level = layer.volume * player.volume;
+      gain.gain.setValueAtTime(0, when);
+      gain.gain.linearRampToValueAtTime(level, Math.min(when + 0.002, (when + end) / 2));
+      gain.gain.setValueAtTime(level, Math.max((when + end) / 2, end - 0.035));
+      gain.gain.linearRampToValueAtTime(0, end);
+      const pan = context.createStereoPanner();
+      const from = layer.pan_start ?? layer.pan ?? 0;
+      const to = layer.pan_end ?? layer.pan ?? 0;
+      pan.pan.setValueAtTime(from + (to - from) * elapsed / span, when);
+      pan.pan.linearRampToValueAtTime(to, end);
+      source.connect(gain).connect(pan).connect(meter);
+      source.start(when, layer.trim_start_ms / 1000 + elapsed * rate);
+      source.stop(end);
+      playing.push(source);
+    } catch {
+      buffers.delete(layer.path);
+      if (token === generation) liveButton.textContent = "Missing audio: " + layer.filename;
+    }
+  });
+}
+
+liveButton.onclick = async () => {
+  context ??= new AudioContext();
+  await context.resume();
+  if (!meter) {
+    meter = context.createAnalyser();
+    meter.fftSize = 4096;
+    meter.connect(context.destination);
+  }
+  live = !live;
+  peakOutput.hidden = !live;
+  liveButton.textContent = live ? "Live SFX: On" : "Live SFX: Off";
+  modeToggle.disabled = live;
+  const time = player.currentTime;
+  const resume = !player.paused;
+  const original = originalSrc || mediaURL(PLAN.video);
+  player.src = live || listenOriginal ? original : (processedSrc || original);
+  player.currentTime = time;
+  stopLayers();
+  if (resume) await player.play();
+};
+for (const event of ["playing", "seeked", "ratechange", "volumechange"]) {
+  player.addEventListener(event, scheduleMix);
+}
+for (const event of ["pause", "waiting", "seeking", "ended"]) player.addEventListener(event, stopLayers);
+
 function updateUndoBtns() {
   undoBtn.disabled = UNDO_STACK.length === 0;
   redoBtn.disabled = REDO_STACK.length === 0;
@@ -138,15 +243,15 @@ function stopScheduled() {
   player.pause();
 }
 
-player.addEventListener("seeking", () => { if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; } });
+player.addEventListener("pause", () => clearTimeout(stopTimer));
 
 document.getElementById("videoFile").addEventListener("change", (e) => {
   const f = e.target.files[0];
-  if (f) { processedSrc = URL.createObjectURL(f); if (!listenOriginal) player.src = processedSrc; }
+  if (f) { processedSrc = URL.createObjectURL(f); if (!live && !listenOriginal) player.src = processedSrc; }
 });
 document.getElementById("origFile").addEventListener("change", (e) => {
   const f = e.target.files[0];
-  if (f) { originalSrc = URL.createObjectURL(f); if (listenOriginal) player.src = originalSrc; }
+  if (f) { originalSrc = URL.createObjectURL(f); if (!live && listenOriginal) player.src = originalSrc; }
 });
 modeToggle.addEventListener("click", () => {
   const t = player.currentTime || 0;
@@ -203,6 +308,7 @@ function previewWindow(beatMs) {
 }
 
 function render() {
+  scheduleMix();
   timeline.innerHTML = "";
   cueList.innerHTML = "";
   const durMs = Math.max(1, Math.round((PLAN.duration_sec || 1) * 1000));
@@ -239,7 +345,7 @@ function render() {
       return b;
     };
     btnRight.appendChild(mkBtn("Preview", "", () => { selectedIdx = idx; previewWindow((lyr.beat_ms || 0) + (lyr.user_offset_ms || 0)); render(); }));
-    btnRight.appendChild(mkBtn("Solo", soloIdx === idx ? "active" : "", () => { soloIdx = soloIdx === idx ? null : idx; PLAN.layers.forEach((l, i) => { l.muted = soloIdx !== null && i !== soloIdx; }); render(); }));
+    btnRight.appendChild(mkBtn("Solo", soloIdx === idx ? "active" : "", () => { soloIdx = soloIdx === idx ? null : idx; render(); }));
     btnRight.appendChild(mkBtn(lyr.muted ? "Muted" : "Mute", lyr.muted ? "muted" : "", () => { pushUndo(); soloIdx = null; lyr.muted = !lyr.muted; render(); }));
     btnRight.appendChild(mkBtn(lyr.locked ? "Locked" : "Unlock", lyr.locked ? "locked" : "", () => { pushUndo(); lyr.locked = !lyr.locked; render(); }));
     headerRow.append(infoLeft, btnRight);
@@ -321,7 +427,7 @@ def generate_review_studio(plan: Dict, output_html: Path) -> Path:
     """Write a standalone, XSS-safe, cross-platform browser Review Studio HTML file."""
     output_html.parent.mkdir(parents=True, exist_ok=True)
     safe_json = json.dumps(plan).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
-    html = HTML_TEMPLATE.replace("__PLAN_JSON__", safe_json)
+    html = HTML_TEMPLATE.replace("__SERVED__", "false").replace("__PLAN_JSON__", safe_json)
     output_html.write_text(html, encoding="utf-8")
     return output_html
 
@@ -342,7 +448,7 @@ def serve_review_studio(plan: Dict, host: str = "127.0.0.1", port: int = 8765) -
                 approved.add(Path(alt["path"]).resolve())
 
     safe_json = json.dumps(plan).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
-    page_bytes = HTML_TEMPLATE.replace("__PLAN_JSON__", safe_json).encode("utf-8")
+    page_bytes = HTML_TEMPLATE.replace("__SERVED__", "true").replace("__PLAN_JSON__", safe_json).encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
@@ -362,12 +468,36 @@ def serve_review_studio(plan: Dict, host: str = "127.0.0.1", port: int = 8765) -
                     self.send_error(403, "Asset not approved")
                     return
                 ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-                data = target.read_bytes()
-                self.send_response(200)
+                size = target.stat().st_size
+                start, end = 0, size - 1
+                requested = re.fullmatch(r"bytes=([0-9]+)-([0-9]*)", self.headers.get("Range", ""))
+                if requested:
+                    start = int(requested[1])
+                    if requested[2]:
+                        end = min(end, int(requested[2]))
+                    if start > end:
+                        self.send_error(416)
+                        return
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                else:
+                    self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(data)))
+                remaining = end - start + 1
+                self.send_header("Content-Length", str(remaining))
                 self.end_headers()
-                self.wfile.write(data)
+                with target.open("rb") as stream:
+                    stream.seek(start)
+                    while remaining:
+                        block = stream.read(min(remaining, 65536))
+                        if not block:
+                            break
+                        try:
+                            self.wfile.write(block)
+                        except (BrokenPipeError, ConnectionResetError):
+                            break
+                        remaining -= len(block)
                 return
             self.send_error(404)
 
